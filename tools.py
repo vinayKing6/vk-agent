@@ -1,4 +1,10 @@
-"""Minimal tool registry and starter built-in tools."""
+"""极简工具注册表与 3 个入门内置工具（read_file / write_file / run_shell）。
+
+设计要点：
+- Tool 只描述“工具长什么样（Schema）”以及“怎么执行（handler）”。
+- ToolRegistry 负责统一导出 Schema 给模型，并在执行时兜底捕获异常——
+  把错误以字符串形式返回给模型，而不是直接抛异常崩掉整个 Agent 循环，让模型有机会自我修正。
+"""
 
 from __future__ import annotations
 
@@ -8,19 +14,21 @@ import inspect
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Union
 
+# 工具处理函数既可以是普通同步函数，也可以是 async 异步函数
 ToolHandler = Callable[..., Union[str, Awaitable[str]]]
 
 
 @dataclass
 class Tool:
-    """A callable tool exposed to the model."""
+    """暴露给大模型调用的单个工具定义。"""
 
-    name: str
-    description: str
-    parameters: dict[str, Any]
-    handler: ToolHandler
+    name: str                    # 工具名称（模型通过该名称发起调用）
+    description: str             # 工具用途说明（直接影响模型何时选择它）
+    parameters: dict[str, Any]   # JSON Schema 格式的入参定义
+    handler: ToolHandler         # 实际执行的 Python 函数
 
     def schema(self) -> dict[str, Any]:
+        """导出协议中立的工具 Schema，具体协议转换交给 llm.py 完成。"""
         return {
             "name": self.name,
             "description": self.description,
@@ -29,7 +37,7 @@ class Tool:
 
 
 class ToolRegistry:
-    """Holds tools, exports schemas, and executes tool calls safely."""
+    """工具注册表：管理可用工具、导出 Schema 并安全执行工具调用。"""
 
     def __init__(self, tools: list[Tool] | None = None) -> None:
         self._tools: dict[str, Tool] = {}
@@ -37,17 +45,21 @@ class ToolRegistry:
             self.register(tool)
 
     def register(self, tool: Tool) -> None:
+        """注册（或按同名覆盖）一个工具。"""
         self._tools[tool.name] = tool
 
     def schemas(self) -> list[dict[str, Any]]:
+        """导出当前所有已注册工具的 Schema 列表，传给 LLMClient。"""
         return [tool.schema() for tool in self._tools.values()]
 
     async def execute(self, name: str, arguments: dict[str, Any]) -> str:
+        """按名称查找并执行工具；任何异常都转为错误文本回传给模型，不中断主循环。"""
         tool = self._tools.get(name)
         if tool is None:
             return f"Error: unknown tool '{name}'"
         try:
             result = tool.handler(**arguments)
+            # 统一兼容同步函数与 async 异步函数
             if inspect.isawaitable(result):
                 result = await result
             return str(result)
@@ -55,10 +67,11 @@ class ToolRegistry:
             return f"Error executing '{name}': {exc}"
 
 
-# ─── Starter built-in tools (minimal subset) ───────────────────
+# ─── 入门内置工具（最小可用集合） ─────────────────────────────────
 
 
 def _read_file(file_path: str) -> str:
+    """读取本地 UTF-8 文本文件；遇到非 UTF-8 字节用替换字符兜底。"""
     path = Path(file_path).expanduser()
     if not path.is_file():
         return f"Error: file not found: {file_path}"
@@ -66,6 +79,7 @@ def _read_file(file_path: str) -> str:
 
 
 def _write_file(file_path: str, content: str) -> str:
+    """写入本地文本文件；父目录不存在时自动创建。"""
     path = Path(file_path).expanduser()
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content, encoding="utf-8")
@@ -73,6 +87,7 @@ def _write_file(file_path: str, content: str) -> str:
 
 
 async def _run_shell(command: str, timeout: float = 30.0) -> str:
+    """异步执行 Shell 命令并捕获 stdout/stderr，带超时强杀保护。"""
     proc = await asyncio.create_subprocess_shell(
         command,
         stdout=asyncio.subprocess.PIPE,
@@ -81,6 +96,7 @@ async def _run_shell(command: str, timeout: float = 30.0) -> str:
     try:
         stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
     except asyncio.TimeoutError:
+        # 超时后杀掉子进程并回收，防止僵尸进程残留
         proc.kill()
         await proc.wait()
         return f"Error: command timed out after {timeout}s"
@@ -94,7 +110,7 @@ async def _run_shell(command: str, timeout: float = 30.0) -> str:
 
 
 def create_default_tools() -> ToolRegistry:
-    """Create a minimal starter registry with read_file, write_file, and run_shell."""
+    """构建 Phase 0 默认工具集（文件读、文件写、命令执行）。"""
     return ToolRegistry(
         [
             Tool(

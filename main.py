@@ -1,4 +1,10 @@
-"""Minimal CLI entry point (one-shot and interactive REPL)."""
+"""极简命令行入口：支持单次执行（one-shot）与交互式对话（REPL）。
+
+用法示例：
+- 交互模式：`python main.py`
+- 单次任务：`python main.py "读取 readme.md 并总结"`
+- 指定模型：`python main.py -m gpt-4o --max-turns 10`
+"""
 
 from __future__ import annotations
 
@@ -10,19 +16,23 @@ from llm import create_llm_from_env
 from loop import Agent
 from models import ToolCall
 from tools import create_default_tools
+from ui import print_welcome
 
 
 def _print_tool_call(call: ToolCall) -> None:
+    """CLI 回调函数：在工具执行前打印工具名与参数。"""
     args = json.dumps(call.arguments, ensure_ascii=False)
     print(f"\n[tool -> {call.name}] {args}")
 
 
 def _print_tool_result(call: ToolCall, result: str) -> None:
+    """CLI 回调函数：在工具执行后打印截断预览，避免终端刷屏。"""
     preview = result if len(result) <= 300 else result[:300] + "... (truncated)"
     print(f"[tool <- {call.name}] {preview}")
 
 
 async def _run_async(args: argparse.Namespace) -> None:
+    """组装 LLMClient、ToolRegistry 与 Agent，并按参数进入 one-shot 或 REPL 模式。"""
     llm = create_llm_from_env(model=args.model)
     agent = Agent(
         llm=llm,
@@ -32,11 +42,13 @@ async def _run_async(args: argparse.Namespace) -> None:
         on_tool_result=_print_tool_result,
     )
 
+    # 传入了位置参数时走 one-shot 模式：执行一次即退出
     if args.prompt:
         answer = await agent.run(" ".join(args.prompt))
         print(f"\n{answer}")
         return
 
+    # 未传 prompt 时进入交互式 REPL 多轮对话
     print("vk-agent minimal REPL (type 'exit' to quit, '/clear' to reset history)")
     while True:
         try:
@@ -61,11 +73,13 @@ async def _run_async(args: argparse.Namespace) -> None:
 
 
 def main() -> None:
+    """解析命令行参数并启动异步事件循环。"""
     parser = argparse.ArgumentParser(prog="vk-agent", description="Minimal agent loop CLI")
     parser.add_argument("prompt", nargs="*", help="One-shot prompt (starts REPL if omitted)")
     parser.add_argument("-m", "--model", default=None, help="Override model ID")
     parser.add_argument("--max-turns", type=int, default=20, help="Max loop turns per request")
     args = parser.parse_args()
+    print_welcome()
     asyncio.run(_run_async(args))
 
 

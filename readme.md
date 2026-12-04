@@ -1,1 +1,56 @@
-a rsi general agent harness
+# vk-agent
+
+面向自进化研究的最简 Agent Harness，当前已实现协议无关的模型—工具循环。
+
+## 安装与配置
+
+在项目根目录执行（需要 Python 3.10 或更高版本）：
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+cp .env.example .env
+```
+
+编辑 `.env`，填写模型服务提供的 API Key、兼容接口地址和模型名称。
+例如使用 OpenAI-compatible 服务：
+
+```dotenv
+OPENAI_API_KEY=填写你的密钥
+OPENAI_BASE_URL=填写服务提供的兼容接口地址
+MODEL=填写模型名称
+```
+
+也支持 `.env.example` 中的 Anthropic-compatible 配置。
+`.env` 不纳入版本管理；不要把真实密钥写进示例文件。
+
+## 运行例子
+
+先体验一次文件读取和回答：
+
+```bash
+python main.py "请调用 read_file 读取 readme.md，用中文概括本项目当前已经实现的能力。"
+```
+
+启动时会显示从原型迁移的倾斜 VK 标识和 `vk-agent` 标题；
+支持 ANSI 的交互终端还会显示颜色和斜体标题。
+
+进入持续对话：
+
+```bash
+python main.py
+```
+
+输入 `exit` 退出，输入 `/clear` 清空对话历史。
+可用 `--max-turns 10` 设置每次请求最多调用模型的轮数，`-m` 覆盖模型名。
+
+## 离线检查
+
+```bash
+python3 -m unittest discover -s tests -v
+python3 main.py --help
+```
+
+欢迎标识参考 `vk-agent-proto/agents/ui.py`；原型的 MIT 许可见
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
