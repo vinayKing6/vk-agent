@@ -17,7 +17,7 @@ agent = Agent(ports=adapt_ports(llm, registry))
 `RunPorts(model=自定义模型端口, tools=自定义工具端口)`。两种构造方式不能混用。
 当前端口层仅适配调用，尚未接入 Hook、存储或后续 Harness 能力。
 
-已完成 P1.2 外层 Wrapper，CLI 的单次任务和交互对话均通过默认 Runner 执行：
+已完成 P1.2 外层 Wrapper，默认 Runner 的独立用法如下：
 
 ```python
 from runtime.runner import DefaultRunner
@@ -30,6 +30,29 @@ answer = await runner.run("概括项目结构")
 消息历史保存在传入的 Agent 中，连续调用保留上下文；`agent.clear()` 清空历史。
 调用链为 `CLI → DefaultRunner → Agent Loop → Model/Tool Ports`。
 参考 kitagent 的 `ExecutionEngine` 执行边界划分，本步尚未迁移恢复、事件或结构化结果。
+
+已完成 P1.3 最小扩展入口。CLI 当前通过 `Harness → DefaultRunner → Agent`
+执行，默认不挂载扩展；也可以在 Python 装配代码中显式启用自己的扩展类：
+
+```python
+from harness import AfterRunEvent, Extension, Harness
+
+class EchoExtension(Extension):
+    id = "echo"
+    hooks = ("after_run",)
+
+    async def after_run(self, event: AfterRunEvent) -> None:
+        print(f"[echo] {event.answer}")
+
+harness = Harness(agent).use(EchoExtension)
+answer = await harness.run("概括项目结构")
+```
+
+`use()` 接收无参构造的扩展类，保存到当前 Harness 的局部配置列表；每次 `run()`
+新建扩展实例，成功完成整个任务后按挂载顺序各通知一次。`after_run` 只接收包含
+输入和回答的只读事件，返回值不会替换回答；未在 `hooks` 声明的方法不触发。
+Loop 异常时不发送成功通知；回调异常向上传播并停止后续回调，不重试已完成任务。
+这只是 §3.5 类入口的第一步，尚不支持 trace/services、端口替换、自动发现或 build/close。
 
 ## 安装与配置
 

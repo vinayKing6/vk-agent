@@ -13,10 +13,10 @@ import asyncio
 import json
 
 from llm import create_llm_from_env
+from harness import Harness
 from loop import Agent
 from models import ToolCall
 from runtime.adapters import adapt_ports
-from runtime.runner import DefaultRunner
 from tools import create_default_tools
 from ui import print_welcome
 
@@ -34,7 +34,7 @@ def _print_tool_result(call: ToolCall, result: str) -> None:
 
 
 async def _run_async(args: argparse.Namespace) -> None:
-    """装配模型、工具、Agent 与默认 Runner，进入 one-shot 或 REPL 模式。"""
+    """装配模型、工具、Agent 与 Harness，进入 one-shot 或 REPL 模式。"""
     llm = create_llm_from_env(model=args.model)
     # CLI 是装配入口：选择真实模型与默认工具，再适配成 Loop 的统一端口。
     # 更换能力时可在这里替换端口对象，Agent.run() 的调度流程无需随之修改。
@@ -44,12 +44,13 @@ async def _run_async(args: argparse.Namespace) -> None:
         on_tool_call=_print_tool_call,
         on_tool_result=_print_tool_result,
     )
-    # P1.2：CLI 通过外层 Runner 启动任务；Runner 只委托，原 Loop 保持不变。
-    runner = DefaultRunner(agent)
+    # P1.3：Harness 内部沿用默认 Runner；未调用 use(Class) 时不加载任何扩展。
+    # 可在此显式挂载自己的扩展类，观察回调由 Harness 派发，Loop 保持不变。
+    harness = Harness(agent)
 
     # 传入了位置参数时走 one-shot 模式：执行一次即退出
     if args.prompt:
-        answer = await runner.run(" ".join(args.prompt))
+        answer = await harness.run(" ".join(args.prompt))
         print(f"\n{answer}")
         return
 
@@ -66,13 +67,13 @@ async def _run_async(args: argparse.Namespace) -> None:
         if user_input.lower() in {"exit", "quit"}:
             break
         if user_input == "/clear":
-            # 会话历史属于 Agent；Runner 持有同一实例，清空后下一次执行立即生效。
+            # 会话历史属于 Agent；Harness 内的 Runner 复用它，清空后立即生效。
             agent.clear()
             print("History cleared.")
             continue
 
         try:
-            answer = await runner.run(user_input)
+            answer = await harness.run(user_input)
             print(f"\n{answer}")
         except Exception as exc:
             print(f"\n[error] {exc}")
