@@ -15,6 +15,7 @@ import json
 from llm import create_llm_from_env
 from loop import Agent
 from models import ToolCall
+from runtime.adapters import adapt_ports
 from tools import create_default_tools
 from ui import print_welcome
 
@@ -34,9 +35,10 @@ def _print_tool_result(call: ToolCall, result: str) -> None:
 async def _run_async(args: argparse.Namespace) -> None:
     """组装 LLMClient、ToolRegistry 与 Agent，并按参数进入 one-shot 或 REPL 模式。"""
     llm = create_llm_from_env(model=args.model)
+    # CLI 是装配入口：选择真实模型与默认工具，再适配成 Loop 的统一端口。
+    # 更换能力时可在这里替换端口对象，Agent.run() 的调度流程无需随之修改。
     agent = Agent(
-        llm=llm,
-        tools=create_default_tools(),
+        ports=adapt_ports(llm, create_default_tools()),
         max_turns=args.max_turns,
         on_tool_call=_print_tool_call,
         on_tool_result=_print_tool_result,

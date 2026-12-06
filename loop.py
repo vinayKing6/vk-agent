@@ -2,16 +2,20 @@
 
 设计原则：
 - 这里只做“调度循环”这一件事，不耦合任何 UI 打印、磁盘存储、权限判断、记忆或上下文折叠；
-- 后续所有高级能力（Phase 1+）都通过外部 Extension 钩子挂载进来，保持本文件长期极简。
+- 模型与工具通过 runtime 端口接入，机制与策略在循环外装配。
 """
 
 from __future__ import annotations
 
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
 
-from llm import LLMClient
 from models import Message, ToolCall
-from tools import ToolRegistry
+from runtime.adapters import adapt_ports
+from runtime.ports import RunPorts
+
+if TYPE_CHECKING:
+    from llm import LLMClient
+    from tools import ToolRegistry
 
 DEFAULT_SYSTEM_PROMPT = (
     "You are vk-agent, a concise and capable coding assistant. "
@@ -23,23 +27,32 @@ class Agent:
     """协议无关的最简裸 Agent。
 
     内部状态极其克制，只维护一个 `self.messages` 对话历史列表：
-    - 模型协议差异隔离在 `self.llm`（llm.py）
-    - 工具定义与执行隔离在 `self.tools`（tools.py）
+    - 模型与工具仅通过 `self.ports` 调用；旧接口由外部适配器转换
     - 外部观察（如 CLI 打印）通过可选回调 `on_tool_call / on_tool_result` 解耦
     """
 
     def __init__(
         self,
-        llm: LLMClient,
+        llm: LLMClient | None = None,
         tools: ToolRegistry | None = None,
         *,
+        ports: RunPorts | None = None,
         system_prompt: str = DEFAULT_SYSTEM_PROMPT,
         max_turns: int = 20,
         on_tool_call: Callable[[ToolCall], None] | None = None,
         on_tool_result: Callable[[ToolCall, str], None] | None = None,
     ) -> None:
-        self.llm = llm
-        self.tools = tools or ToolRegistry()
+        # P1.1 支持外部直接注入端口，也兼容 P0 的 llm/tools 构造方式。
+        # 两套依赖不能混用，避免调用方传入的某个对象被悄悄忽略。
+        if ports is not None:
+            if llm is not None or tools is not None:
+                raise ValueError("Pass either ports or llm/tools, not both")
+            self.ports = ports
+        else:
+            if llm is None:
+                raise ValueError("Agent requires llm or ports")
+            # 兼容分支仅做接口适配，run() 内统一使用端口，不维护两套循环。
+            self.ports = adapt_ports(llm, tools)
         self.system_prompt = system_prompt
         self.max_turns = max_turns
         self.on_tool_call = on_tool_call
@@ -58,9 +71,11 @@ class Agent:
         # 2. 进入 ReAct 主循环（用 max_turns 防止模型陷入死循环）
         for _ in range(self.max_turns):
             # 2a. 把当前完整历史 + 工具 Schema 发给模型做下一步推理
-            response = await self.llm.complete(
+            # P1.1 只将 complete() 改为端口 infer()，输入仍是原消息与系统提示。
+            # 借鉴 pi 的外部推理函数注入；本步尚未加入其上下文变换或流式处理。
+            response = await self.ports.model.infer(
                 messages=self.messages,
-                tools=self.tools.schemas(),
+                tools=self.ports.tools.schemas(),
                 system=self.system_prompt,
             )
             # 2b. 无论是否含工具调用，都要先把模型回复写入历史（后续 tool_result 需与之配对）
@@ -81,7 +96,9 @@ class Agent:
                 if self.on_tool_call:
                     self.on_tool_call(call)
 
-                result = await self.tools.execute(call.name, call.arguments)
+                # 端口接收完整 ToolCall；旧 Registry 所需的拆参交给外部适配器。
+                # 回调、执行、结果回写的顺序保持 P0 行为。
+                result = await self.ports.tools.execute(call)
 
                 if self.on_tool_result:
                     self.on_tool_result(call, result)

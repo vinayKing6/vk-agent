@@ -2,6 +2,21 @@
 
 面向自进化研究的最简 Agent Harness，当前已实现协议无关的模型—工具循环。
 
+已完成学习路线 P1.1：Loop 通过 `runtime/ports.py` 中的 `ModelPort.infer()`
+和 `ToolPort.execute()` 调用模型与工具。`runtime/adapters.py` 将现有
+`LLMClient.complete()`、`ToolRegistry` 原样接入，CLI 使用显式装配：
+
+```python
+from loop import Agent
+from runtime.adapters import adapt_ports
+
+agent = Agent(ports=adapt_ports(llm, registry))
+```
+
+原来的 `Agent(llm=llm, tools=registry)` 构造方式仍可使用；也可直接注入
+`RunPorts(model=自定义模型端口, tools=自定义工具端口)`。两种构造方式不能混用。
+当前端口层仅适配调用，尚未接入 Hook、存储或后续 Harness 能力。
+
 ## 安装与配置
 
 在项目根目录执行（需要 Python 3.10 或更高版本）：
