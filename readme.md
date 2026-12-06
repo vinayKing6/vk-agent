@@ -17,6 +17,20 @@ agent = Agent(ports=adapt_ports(llm, registry))
 `RunPorts(model=自定义模型端口, tools=自定义工具端口)`。两种构造方式不能混用。
 当前端口层仅适配调用，尚未接入 Hook、存储或后续 Harness 能力。
 
+已完成 P1.2 外层 Wrapper，CLI 的单次任务和交互对话均通过默认 Runner 执行：
+
+```python
+from runtime.runner import DefaultRunner
+
+runner = DefaultRunner(agent)
+answer = await runner.run("概括项目结构")
+```
+
+`DefaultRunner.run()` 只委托一次 `Agent.run()`，原样返回回答与传播异常。
+消息历史保存在传入的 Agent 中，连续调用保留上下文；`agent.clear()` 清空历史。
+调用链为 `CLI → DefaultRunner → Agent Loop → Model/Tool Ports`。
+参考 kitagent 的 `ExecutionEngine` 执行边界划分，本步尚未迁移恢复、事件或结构化结果。
+
 ## 安装与配置
 
 在项目根目录执行（需要 Python 3.10 或更高版本）：

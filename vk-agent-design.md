@@ -6,7 +6,7 @@
 >
 > **组织原则**：`runtime/` 放公共执行原语，`defaults/` 放参考机制与基线策略。**一篇论文一个独立入口类，默认一个目录；小实验也可一个 `.py`**。论文的算法、工具、权限、Prompt 和实验配置均留在自己的包内，不按研究维度拆到全局目录。一个类可以实现多个能力接口，接口分离不要求文件或类分离。
 >
-> **文档状态（2026-12-06）**：本文为目标架构。当前已完成 P0 与 P1.1（最小端口及旧接口适配），其余目录、类型及 API 仍为待实现设计。前次设计检查覆盖五个本地 `*-proto` 的相关源码；参考实现不等于已迁移，也不构成真实模型效果证据。
+> **文档状态（2026-12-06）**：本文为目标架构。当前已完成 P0、P1.1（最小端口及旧接口适配）与 P1.2（默认 Runner 包装层），其余目录、类型及 API 仍为待实现设计。前次设计检查覆盖五个本地 `*-proto` 的相关源码；参考实现不等于已迁移，也不构成真实模型效果证据。
 
 ## 1. 检查结论与设计约束
 
@@ -15,6 +15,8 @@
 根目录现有 `models.py`、`llm.py`、`tools.py`、`loop.py`、`main.py` 和 `tests/test_loop.py`。`Agent.run()` 已是模型—工具循环，协议适配集中在 `llm.py`，适合作为起点。但尚无本文设计的 Harness、端口装配、权限边界、状态隔离或 RSI 控制器。当前 `self.messages` 同时充当历史与模型上下文，后续需要拆开。本次执行 `python3 -m unittest discover -s tests -v`，现有 6 项测试全部通过；这只验证当前基础行为，不代表目标架构已实现。
 
 2026-12-06 P1.1 更新：新增 `runtime/ports.py` 的 `ModelPort`、`ToolPort` 和 `RunPorts`，以及 `runtime/adapters.py` 的 LLM/Registry 适配器；Loop 改为调用 `infer/execute`，CLI 显式注入端口，同时兼容原构造方式。13 项离线测试全部通过，涵盖请求/响应透传、消息历史、回调、错误及原有闭环。此处仅完成最小端口适配，未实现后续 Harness 装配、Hook 或存储。
+
+2026-12-06 P1.2 更新：新增 `runtime/runner.py` 的 `DefaultRunner(agent)`，仅委托一次原 `Agent.run()`；CLI 的单次任务和交互对话通过 Runner 执行。消息历史仍归传入的 Agent 管理，清空操作继续使用 `agent.clear()`。16 项离线测试全部通过，新增覆盖直接与包装路径的请求、回答、历史、工具及回调等价性，以及异常透传和轮数上限。本步仅借鉴 kitagent 的执行边界划分，尚未迁移其恢复、事件或结构化结果契约。
 
 旧设计的方向可以保留，但必须修正以下问题：
 
@@ -542,7 +544,7 @@ vk-agent/
 | 步骤 | 这次只实现什么 / 主要修改文件 | 参考源码与阅读入口 | 怎么判断学会了 |
 | --- | --- | --- | --- |
 | P1.1 端口适配，行为不变（已完成，2026-12-06） | runtime/ports.py 定义最少的 infer/execute 接口；在 loop.py 外适配现有 LLM/Registry。 | [pi-proto/packages/agent/src/types.ts](pi-proto/packages/agent/src/types.ts) → `AgentLoopConfig` | FakeLLM 的输入、输出与原 Loop 相同；暂不接 Hook 和存储。已通过原 6 项测试与新增 7 项端口契约测试。 |
-| P1.2 外层 Wrapper | runtime/runner.py 包一层默认 Runner，只调用原 Loop。 | [kitagent-proto/src/agent_runtime/core/engine/base.py](kitagent-proto/src/agent_runtime/core/engine/base.py) → `ExecutionEngine` | 使用 Runner 和直接用 Agent 得到同样结果；理解调度形态与 Loop 的边界。 |
+| P1.2 外层 Wrapper（已完成，2026-12-06） | runtime/runner.py 的 DefaultRunner 只委托原 Agent.run()，CLI 使用 Runner。 | [kitagent-proto/src/agent_runtime/core/engine/base.py](kitagent-proto/src/agent_runtime/core/engine/base.py) → `ExecutionEngine` | 直接与包装路径的回答、模型请求、历史、工具和回调一致；异常与轮数上限保持原样。已通过全部 16 项离线测试（新增 3 项）。 |
 | P1.3 第一个空扩展类 | harness.py 只定义轻量 Extension 与显式 use(Class)，先不做 registry。 | [pi-proto/packages/coding-agent/src/core/extensions/types.ts](pi-proto/packages/coding-agent/src/core/extensions/types.ts) → `ExtensionFactory` | 挂载 EchoExtension 仅记录一次回调，不改变回答；借鉴工厂式赋能，对照本文 §3.5 定义类入口。 |
 | P1.4 一个 Context 接口 | runtime/ports.py 增加 ContextPolicy；默认仅原样返回请求。 | [pi-proto/packages/agent/src/types.ts](pi-proto/packages/agent/src/types.ts) → `transformContext` | 一个测试扩展增加可见提示，卸载后消失；Loop 无感知。 |
 | P1.5 局部 replace | harness.py 实现单端口替换表，先只支持 context.policy。 | [pi-proto/packages/agent/src/types.ts](pi-proto/packages/agent/src/types.ts) → `AgentLoopConfig` | A 被 B 替换；无替换声明的第二提供者报错，不按 import 顺序覆盖。 |
