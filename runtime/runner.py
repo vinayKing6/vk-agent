@@ -1,4 +1,4 @@
-"""P1.2：在原 Agent Loop 外增加最小的默认执行入口。
+"""默认执行入口：P1.2 委托原 Loop，P1.4 可选接入请求级 Context。
 
 参考 kitagent-proto/src/agent_runtime/core/engine/base.py 的 ExecutionEngine：
 外层调用者通过执行边界启动任务，具体执行实现负责完成编排。
@@ -9,6 +9,8 @@
 from __future__ import annotations
 
 from loop import Agent
+from runtime.context import ContextModel
+from runtime.ports import ContextPolicy, RunPorts
 
 
 class DefaultRunner:
@@ -17,14 +19,26 @@ class DefaultRunner:
     使用组合而非继承，保持依赖方向为 Runner -> Agent；Agent 无需知道 Runner。
     复用同一个 Agent，因此连续调用会保留其消息历史。Runner 不另建消息列表，
     不重置上下文，也不自动重试；清空历史仍由调用方显式调用 agent.clear()。
+    可选 Context 只装饰本次模型请求，不改变上述历史归属。
     """
 
     def __init__(self, agent: Agent) -> None:
         # 模型、工具、提示和回调已由调用方配置好，这里只保存现有 Agent 引用。
         self.agent = agent
 
-    async def run(self, user_input: str) -> str:
+    async def run(self, user_input: str, *, context: ContextPolicy | None = None) -> str:
         """执行一次完整用户请求，原样返回回答，并让原异常向上传播。"""
         # 只委托一次：工具循环与 max_turns 保护都由 Agent.run() 负责。
         # 此处 await 完整请求，避免把一次用户任务误拆成多个模型推理轮次。
-        return await self.agent.run(user_input)
+        if context is None:
+            return await self.agent.run(user_input)
+
+        # P1.4：只在本次运行中包装模型端口，工具端口保持原对象。
+        # Agent 不感知 Context；同一 Agent 不支持并发运行，与既有消息历史边界一致。
+        original_ports = self.agent.ports
+        self.agent.ports = RunPorts(ContextModel(original_ports.model, context), original_ports.tools)
+        try:
+            return await self.agent.run(user_input)
+        finally:
+            # 成功、异常和取消都恢复原端口，防止包装层叠加或影响下一次裸 Agent 调用。
+            self.agent.ports = original_ports

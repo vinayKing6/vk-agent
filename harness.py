@@ -2,8 +2,8 @@
 
 参考 pi-proto/packages/coding-agent/src/core/extensions/types.ts 的
 ExtensionFactory 与 ExtensionAPI.on：外部提供扩展入口，并显式订阅事件。
-本项目按设计 §3.5 使用类入口和 hooks 声明；本步仅实现 after_run(event)，
-尚未实现目标 SDK 的 trace/services、端口替换、工具注册或资源关闭协议。
+本项目按设计 §3.5 使用类入口和 hooks 声明；P1.4 新增 build_request(request)，
+尚未实现目标 SDK 的 trace/services、端口替换表、工具注册或资源关闭协议。
 """
 
 from __future__ import annotations
@@ -11,6 +11,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from loop import Agent
+from runtime.context import PassThroughContext
+from runtime.ports import ModelRequest
 from runtime.runner import DefaultRunner
 
 
@@ -39,6 +41,27 @@ class Extension:
         """可选的成功结束观察回调；默认空操作，返回值不参与回答生成。"""
 
 
+    async def build_request(self, request: ModelRequest) -> ModelRequest:
+        """可选的请求变换；需声明 build_request Hook，默认原样返回请求。"""
+        return request
+
+
+class _ExtensionContext:
+    """把本次扩展的请求 Hook 接到 ContextPolicy.build()，Loop 无需认识 Hook。"""
+
+    def __init__(self, extensions: list[Extension]) -> None:
+        self.extensions = extensions
+
+    async def build(self, request: ModelRequest) -> ModelRequest:
+        request = await PassThroughContext().build(request)
+        for extension in self.extensions:
+            if "build_request" in extension.hooks:
+                request = await extension.build_request(request)
+                if not isinstance(request, ModelRequest):
+                    raise TypeError("build_request() must return ModelRequest")
+        return request
+
+
 class Harness:
     """在默认 Runner 外派发扩展事件；不向 Loop 注入扩展判断。
 
@@ -59,18 +82,30 @@ class Harness:
         if not isinstance(extension_type.id, str) or not extension_type.id.strip():
             raise ValueError("Extension requires a non-empty id")
         # 只开放本阶段真正有消费方的事件，避免配置看似成功却没有效果。
-        if extension_type.hooks not in ((), ("after_run",)):
-            raise ValueError("P1.3 only supports hooks=() or ('after_run',)")
+        hooks = extension_type.hooks
+        if (not isinstance(hooks, tuple)
+                or any(hook not in ("after_run", "build_request") for hook in hooks)
+                or len(set(hooks)) != len(hooks)):
+            raise ValueError("Only unique after_run/build_request hooks are supported")
         if extension_type in self._extension_types:
             raise ValueError("Extension class is already mounted")
         self._extension_types.append(extension_type)
+        return self
+
+    def unuse(self, extension_type: type[Extension]) -> Harness:
+        """从局部配置移除类，下一次运行不再创建它；当前运行使用的快照不受影响。
+
+        本步只移除请求/观察回调配置，没有工具归属注销或资源关闭等完整生命周期。
+        """
+        self._extension_types.remove(extension_type)
         return self
 
     async def run(self, user_input: str) -> str:
         """委托完整任务，成功后按挂载顺序各通知一次，最后返回原回答。"""
         # 固定本次挂载快照并构造私有实例；不复用上次请求的扩展可变状态。
         extensions = [extension_type() for extension_type in tuple(self._extension_types)]
-        answer = await self._runner.run(user_input)
+        # 同一批实例参与请求变换与结束观察，每次模型推理都重新构造请求。
+        answer = await self._runner.run(user_input, context=_ExtensionContext(extensions))
         event = AfterRunEvent(user_input=user_input, answer=answer)
         for extension in extensions:
             if "after_run" in extension.hooks:

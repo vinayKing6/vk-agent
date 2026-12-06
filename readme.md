@@ -15,7 +15,7 @@ agent = Agent(ports=adapt_ports(llm, registry))
 
 原来的 `Agent(llm=llm, tools=registry)` 构造方式仍可使用；也可直接注入
 `RunPorts(model=自定义模型端口, tools=自定义工具端口)`。两种构造方式不能混用。
-当前端口层仅适配调用，尚未接入 Hook、存储或后续 Harness 能力。
+P1.1 端口层负责适配调用；P1.3/P1.4 的外部 Harness 进一步接入观察与请求变换。
 
 已完成 P1.2 外层 Wrapper，默认 Runner 的独立用法如下：
 
@@ -31,7 +31,7 @@ answer = await runner.run("概括项目结构")
 调用链为 `CLI → DefaultRunner → Agent Loop → Model/Tool Ports`。
 参考 kitagent 的 `ExecutionEngine` 执行边界划分，本步尚未迁移恢复、事件或结构化结果。
 
-已完成 P1.3 最小扩展入口。CLI 当前通过 `Harness → DefaultRunner → Agent`
+已完成 P1.3 最小扩展入口。CLI 通过 `Harness → DefaultRunner → Agent`
 执行，默认不挂载扩展；也可以在 Python 装配代码中显式启用自己的扩展类：
 
 ```python
@@ -53,6 +53,35 @@ answer = await harness.run("概括项目结构")
 输入和回答的只读事件，返回值不会替换回答；未在 `hooks` 声明的方法不触发。
 Loop 异常时不发送成功通知；回调异常向上传播并停止后续回调，不重试已完成任务。
 这只是 §3.5 类入口的第一步，尚不支持 trace/services、端口替换、自动发现或 build/close。
+
+已完成 P1.4 请求级 Context：每次模型推理前执行 `ContextPolicy.build(request)`，
+默认 `PassThroughContext` 原样返回请求。扩展也可订阅 `build_request` 添加提示：
+
+```python
+from dataclasses import replace
+from runtime.ports import ModelRequest
+
+class ChineseHint(Extension):
+    id = "chinese_hint"
+    hooks = ("build_request",)
+
+    async def build_request(self, request: ModelRequest) -> ModelRequest:
+        return replace(request, system=request.system + "\n请使用中文回答。")
+
+harness = Harness(agent).use(ChineseHint)
+answer = await harness.run("概括项目结构")
+harness.unuse(ChineseHint)  # 下一次请求不再注入提示
+```
+
+`ContextModel` 包装模型端口，先深拷贝消息和工具 Schema，再执行请求变换；
+临时提示不会直接写入 `agent.messages` 或 `agent.system_prompt`。模型生成的回答
+仍正常保存，因此已生成的历史内容不会因卸载扩展而被删除。
+`build_request` 可与 `after_run` 同时声明，并使用同一个本次运行实例；前者每次推理
+执行，后者每个成功任务执行一次。多个请求 Hook 按挂载顺序组合，这不是 P1.5 的
+单端口提供者替换。`unuse(Class)` 只移除下次运行配置，尚不处理工具注销或资源关闭。
+策略异常或无效返回值会使请求失败；Runner 在成功、异常和取消时恢复原端口。
+同一 Agent/Harness 当前仅支持串行运行。直接使用 Runner 时也可显式传入策略：
+`await DefaultRunner(agent).run("任务", context=MyContext())`。
 
 ## 安装与配置
 

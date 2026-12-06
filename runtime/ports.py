@@ -2,7 +2,8 @@
 
 P1.1 参考 pi-proto/packages/agent/src/types.ts 的 AgentLoopConfig：
 借鉴从外部显式传入能力的方式；此处仅抽取模型推理与工具执行两个接口。
-pi 的流式调用、convertToLlm 和 transformContext 不在本步迁移范围内。
+P1.4 进一步借鉴 transformContext，增加请求级 ContextPolicy；流式调用和
+convertToLlm 仍不在当前实现范围内。
 """
 
 from __future__ import annotations
@@ -38,6 +39,28 @@ class ToolPort(Protocol):
     def schemas(self) -> list[dict[str, Any]]: ...
 
     async def execute(self, call: ToolCall) -> str: ...
+
+
+@dataclass
+class ModelRequest:
+    """请求模型所需的现有字段；Context 处理副本，不直接编辑会话历史。
+
+    消息仍使用协议中立的 Message，工具仍是 Schema，未引入目标设计的 services。
+    """
+
+    messages: list[Message]
+    tools: list[dict[str, Any]]
+    system: str
+
+
+class ContextPolicy(Protocol):
+    """每次推理前构造模型请求；默认透传，也可返回修改后的请求。
+
+    参考 pi 的 transformContext，本步将变换范围表示为 ModelRequest。
+    异常按本项目策略向上传播，不采用 pi 的静默安全回退约定。
+    """
+
+    async def build(self, request: ModelRequest) -> ModelRequest: ...
 
 
 @dataclass
