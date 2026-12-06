@@ -3,16 +3,18 @@
 参考 pi-proto/packages/coding-agent/src/core/extensions/types.ts 的
 ExtensionFactory 与 ExtensionAPI.on：外部提供扩展入口，并显式订阅事件。
 本项目按设计 §3.5 使用类入口和 hooks 声明；P1.4 新增 build_request(request)，
-尚未实现目标 SDK 的 trace/services、端口替换表、工具注册或资源关闭协议。
+P1.5 仅增加 context.policy 单端口替换；其他端口、目标 SDK 的 trace/services、
+工具注册与资源关闭协议仍未实现。
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from inspect import iscoroutinefunction
 
 from loop import Agent
 from runtime.context import PassThroughContext
-from runtime.ports import ModelRequest
+from runtime.ports import ContextPolicy, ModelRequest
 from runtime.runner import DefaultRunner
 
 
@@ -36,6 +38,13 @@ class Extension:
 
     id: str = ""
     hooks: tuple[str, ...] = ()
+    # P1.5 只识别 context.policy；replaces 同时表示提供该端口，无需重复 provides。
+    provides: tuple[str, ...] = ()
+    replaces: tuple[str, ...] = ()
+
+    async def build(self, request: ModelRequest) -> ModelRequest:
+        """Context 提供者需重写本方法；仅声明端口但未实现时会在挂载时报错。"""
+        raise NotImplementedError("Context provider must implement build()")
 
     async def after_run(self, event: AfterRunEvent) -> None:
         """可选的成功结束观察回调；默认空操作，返回值不参与回答生成。"""
@@ -49,11 +58,16 @@ class Extension:
 class _ExtensionContext:
     """把本次扩展的请求 Hook 接到 ContextPolicy.build()，Loop 无需认识 Hook。"""
 
-    def __init__(self, extensions: list[Extension]) -> None:
+    def __init__(self, extensions: list[Extension], policy: ContextPolicy) -> None:
         self.extensions = extensions
+        self.policy = policy
 
     async def build(self, request: ModelRequest) -> ModelRequest:
-        request = await PassThroughContext().build(request)
+        # 单提供者策略先构造请求，再执行已有的多提供者 Hook 管道。
+        # 不串联被替换策略的 build()，也不根据方法名偷偷启用未声明的能力。
+        request = await self.policy.build(request)
+        if not isinstance(request, ModelRequest):
+            raise TypeError("ContextPolicy.build() must return ModelRequest")
         for extension in self.extensions:
             if "build_request" in extension.hooks:
                 request = await extension.build_request(request)
@@ -74,6 +88,46 @@ class Harness:
         # 保存已挂载的扩展类，而不是扩展实例；每次 run() 时才创建全新的实例，
         # 避免不同请求之间共享扩展的可变状态。
         self._extension_types: list[type[Extension]] = []
+        # 默认透传是保底实现，第一个显式提供者可接管；第二个须声明替换。
+        self._bindings: dict[str, type[Extension] | type[PassThroughContext]] = {
+            "context.policy": PassThroughContext,
+        }
+
+    @staticmethod
+    def _resolve_bindings(
+        extension_types: list[type[Extension]],
+    ) -> dict[str, type[Extension] | type[PassThroughContext]]:
+        """从候选配置重建局部绑定表，校验失败时不改动现有配置。
+
+        借鉴 pi 的 AgentLoopConfig 显式传入策略；冲突与 replaces 规则来自
+        本项目设计 §3.3/§3.5，并非 pi 原有的同名替换 API。
+        """
+        bindings: dict[str, type[Extension] | type[PassThroughContext]] = {
+            "context.policy": PassThroughContext,
+        }
+        for extension_type in extension_types:
+            for field in ("provides", "replaces"):
+                ports = getattr(extension_type, field)
+                if (not isinstance(ports, tuple)
+                        or any(port != "context.policy" for port in ports)
+                        or len(set(ports)) != len(ports)):
+                    raise ValueError(f"{extension_type.id}: {field} only supports ('context.policy',) or ()")
+            declares_context = bool(extension_type.provides or extension_type.replaces)
+            implements_build = extension_type.build is not Extension.build
+            if implements_build and not declares_context:
+                raise ValueError(f"{extension_type.id}: build() requires provides/replaces=('context.policy',)")
+            if not declares_context:
+                continue
+            if not implements_build or not iscoroutinefunction(extension_type.build):
+                raise ValueError(f"{extension_type.id}: context.policy requires an implemented async build()")
+            current = bindings["context.policy"]
+            if current is not PassThroughContext and "context.policy" not in extension_type.replaces:
+                raise ValueError(
+                    f"context.policy already provided by {current.id}; "
+                    f"{extension_type.id} must declare replaces=('context.policy',)"
+                )
+            bindings["context.policy"] = extension_type
+        return bindings
 
     def use(self, extension_type: type[Extension]) -> Harness:
         """显式挂载扩展类并返回自身以便链式调用，此时不创建扩展实例。"""
@@ -89,7 +143,10 @@ class Harness:
             raise ValueError("Only unique after_run/build_request hooks are supported")
         if extension_type in self._extension_types:
             raise ValueError("Extension class is already mounted")
-        self._extension_types.append(extension_type)
+        candidate = [*self._extension_types, extension_type]
+        bindings = self._resolve_bindings(candidate)
+        self._extension_types = candidate
+        self._bindings = bindings
         return self
 
     def unuse(self, extension_type: type[Extension]) -> Harness:
@@ -97,15 +154,26 @@ class Harness:
 
         本步只移除请求/观察回调配置，没有工具归属注销或资源关闭等完整生命周期。
         """
-        self._extension_types.remove(extension_type)
+        # 重放剩余配置，使卸载 B 后恢复 A；若 A 也已卸载则回退到默认策略。
+        candidate = self._extension_types.copy()
+        candidate.remove(extension_type)
+        bindings = self._resolve_bindings(candidate)
+        self._extension_types = candidate
+        self._bindings = bindings
         return self
 
     async def run(self, user_input: str) -> str:
         """委托完整任务，成功后按挂载顺序各通知一次，最后返回原回答。"""
         # 固定本次挂载快照并构造私有实例；不复用上次请求的扩展可变状态。
-        extensions = [extension_type() for extension_type in tuple(self._extension_types)]
+        extension_types = tuple(self._extension_types)
+        provider = self._bindings["context.policy"]
+        instances = {extension_type: extension_type() for extension_type in extension_types}
+        extensions = list(instances.values())
+        # 提供者与自身 Hook 复用同一个本次运行实例；只替换 build 能力，
+        # 原提供者若仍挂载，其显式声明的观察/请求 Hook 继续保留。
+        policy = PassThroughContext() if provider is PassThroughContext else instances[provider]
         # 同一批实例参与请求变换与结束观察，每次模型推理都重新构造请求。
-        answer = await self._runner.run(user_input, context=_ExtensionContext(extensions))
+        answer = await self._runner.run(user_input, context=_ExtensionContext(extensions, policy))
         event = AfterRunEvent(user_input=user_input, answer=answer)
         for extension in extensions:
             if "after_run" in extension.hooks:

@@ -52,7 +52,8 @@ answer = await harness.run("概括项目结构")
 新建扩展实例，成功完成整个任务后按挂载顺序各通知一次。`after_run` 只接收包含
 输入和回答的只读事件，返回值不会替换回答；未在 `hooks` 声明的方法不触发。
 Loop 异常时不发送成功通知；回调异常向上传播并停止后续回调，不重试已完成任务。
-这只是 §3.5 类入口的第一步，尚不支持 trace/services、端口替换、自动发现或 build/close。
+这是 §3.5 类入口的第一步；trace/services、自动发现和 build/close 仍未实现，
+单个 Context 策略的替换见下文 P1.5。
 
 已完成 P1.4 请求级 Context：每次模型推理前执行 `ContextPolicy.build(request)`，
 默认 `PassThroughContext` 原样返回请求。扩展也可订阅 `build_request` 添加提示：
@@ -82,6 +83,39 @@ harness.unuse(ChineseHint)  # 下一次请求不再注入提示
 策略异常或无效返回值会使请求失败；Runner 在成功、异常和取消时恢复原端口。
 同一 Agent/Harness 当前仅支持串行运行。直接使用 Runner 时也可显式传入策略：
 `await DefaultRunner(agent).run("任务", context=MyContext())`。
+
+已完成 P1.5 `context.policy` 单提供者替换。提供者实现 `async build(request)`，
+并声明 `provides=("context.policy",)`；替换者声明 `replaces=("context.policy",)`，
+该声明同时表示提供能力，无需再次写 provides：
+
+```python
+class ContextA(Extension):
+    id = "context_a"
+    provides = ("context.policy",)
+
+    async def build(self, request: ModelRequest) -> ModelRequest:
+        return replace(request, system=request.system + "\n提示 A")
+
+class ContextB(Extension):
+    id = "context_b"
+    replaces = ("context.policy",)
+
+    async def build(self, request: ModelRequest) -> ModelRequest:
+        return replace(request, system=request.system + "\n提示 B")
+
+harness = Harness(agent).use(ContextA).use(ContextB)
+answer = await harness.run("任务")  # 只注入提示 B
+harness.unuse(ContextB)
+answer = await harness.run("任务")  # 恢复提示 A
+```
+
+第一个显式提供者接管默认透传策略；已有提供者时，未声明 replaces 的第二提供者
+在 `use()` 阶段报错，不静默覆盖。配置校验成功后才更新绑定，失败时保留原配置。
+当前只支持 context.policy，其他端口和多端口组合留给后续阶段。
+每次推理先执行选中提供者的 `build()`，再按顺序执行所有已挂载的 `build_request`
+Hook。替换只改变策略槽位，A 若仍挂载，其显式 Hook 继续执行；要移除整个 A，
+需调用 `unuse(ContextA)`。未重写 async build、未声明端口或返回无效请求会报错。
+卸载后重新解析剩余配置，最终可回退到默认透传策略；运行中的快照不随配置切换改变。
 
 ## 安装与配置
 
