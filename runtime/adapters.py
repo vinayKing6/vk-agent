@@ -37,6 +37,13 @@ class ToolRegistryAdapter:
         # 每次读取当前 Registry，保证适配后新增的工具也能出现在模型请求中。
         return self.registry.schemas()
 
+    def owners(self) -> dict[str, str]:
+        return self.registry.owners()
+
+    def snapshot(self) -> ToolRegistryAdapter:
+        """P1.8 固定本次工具定义，后续注册不改变活动 Run。"""
+        return ToolRegistryAdapter(self.registry.snapshot())
+
     async def execute(self, call: ToolCall) -> str:
         # Registry 只需名称和参数；调用 ID 由 Loop 用于关联 tool 结果消息。
         # 同步/异步 handler、未知工具及异常转错误文本的行为继续由 Registry 负责。

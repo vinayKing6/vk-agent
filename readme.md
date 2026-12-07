@@ -52,7 +52,7 @@ answer = await harness.run("概括项目结构")
 新建扩展实例，成功完成整个任务后按挂载顺序各通知一次。`after_run` 只接收包含
 输入和回答的只读事件，返回值不会替换回答；未在 `hooks` 声明的方法不触发。
 Loop 异常时不发送成功通知；回调异常向上传播并停止后续回调，不重试已完成任务。
-这是 §3.5 类入口的第一步；trace/services、自动发现和 build/close 仍未实现，
+这是 §3.5 类入口的第一步；trace/services 与自动发现仍未实现，生命周期见 P1.8，
 单个 Context 策略的替换见下文 P1.5。
 
 已完成 P1.4 请求级 Context：每次模型推理前执行 `ContextPolicy.build(request)`，
@@ -79,7 +79,7 @@ harness.unuse(ChineseHint)  # 下一次请求不再注入提示
 仍正常保存，因此已生成的历史内容不会因卸载扩展而被删除。
 `build_request` 可与 `after_run` 同时声明，并使用同一个本次运行实例；前者每次推理
 执行，后者每个成功任务执行一次。多个请求 Hook 按挂载顺序组合，这不是 P1.5 的
-单端口提供者替换。`unuse(Class)` 只移除下次运行配置，尚不处理工具注销或资源关闭。
+单端口提供者替换。`unuse(Class)` 更新下次运行配置，活动会话的工具注销和资源释放由 close 负责。
 策略异常或无效返回值会使请求失败；Runner 在成功、异常和取消时恢复原端口。
 同一 Agent/Harness 当前仅支持串行运行。直接使用 Runner 时也可显式传入策略：
 `await DefaultRunner(agent).run("任务", context=MyContext())`。
@@ -181,6 +181,38 @@ consumer/interface contract，配置不会半挂载。Skill 目前只是显式�
 不读取 SKILL.md；LearningProposal 只在内存中保存，不执行评测、落盘、采用或发布。
 这些接口不包含完整 Trace/services；默认组合仍只有 Prompt 和 Context。
 本步按槽位局部替换，多端口扩展的原子冲突检查、依赖排序等留给 P1.9。
+
+已完成 P1.8 生命周期与归属。原来的 `await harness.run("任务")` 现在自动完成
+`build → 执行 → close`，也可显式控制单次会话：
+
+```python
+harness = Harness.default(agent).use(MyExtension)
+async with await harness.build() as run:
+    print(run.tool_owners)  # 工具名 → owner 的诊断副本
+    print(run.hook_owners)  # Hook 名 → owner 列表的诊断副本
+    answer = await run.run("任务")
+# 离开作用域后 run.closed 为 True，工具和 Hook 登记已清空。
+```
+
+每个 build 创建一批私有实例；一个会话仅执行一次用户任务。扩展可实现同步
+`tools() -> tuple[Tool, ...]` 和异步 `close()`：工具 handler 可绑定本实例，
+关闭时释放该实例持有的文件、连接或缓存。工具 owner 由装配器使用扩展 id 赋值，
+覆盖工具自报 owner；同名工具（包括与调用方工具冲突）报错，不覆盖。
+Hook 在 build 时也按 owner 固定登记。重复扩展 id 会拒绝，避免不同实例共用归属。
+
+`unuse(Class)` 不热改已构建的会话，下一次 build 不再创建该 owner 的工具/Hook。
+close 先注销本会话的入口，再逆序尝试每个已构造组件的 close；重复关闭是空操作。
+构建失败、运行异常、Hook 异常或取消均触发自动清理，运行异常仍为主错误，清理错误
+保留在异常原因链中；清理失败不会跳过其他组件。构造函数抛错前自身取得的资源仍需
+由该构造函数处理。使用裸 `await harness.build()` 时，调用方必须关闭会话，或使用
+上述 async with；`await harness.close()` 可关闭当前未执行中的会话。运行中应先取消
+并等待运行任务，不能通过 close 在工具执行中途撤销资源。
+
+CLI 显式挂载 `defaults.tools.DefaultTools`，其 tools() 复用原三个文件/Shell 工具，
+与论文工具经过相同登记入口。`Harness.default(agent)` 本身仍只配置 Prompt/Context，
+不会额外替调用方选择模型和工具。调用方 Registry 不被修改，Registry 适配器提供
+本次定义快照；自定义 ToolPort 固定名称与 Schema，其后端状态仍由调用方负责。
+owner 是归属信息，不代表权限授权；effects、审批、沙箱等仍在 P2 后续步骤实现。
 
 ## 安装与配置
 

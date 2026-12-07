@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from loop import Agent
 from runtime.context import ContextModel
-from runtime.ports import ContextPolicy, RunPorts
+from runtime.ports import ContextPolicy, RunPorts, ToolPort
 
 
 class DefaultRunner:
@@ -26,17 +26,22 @@ class DefaultRunner:
         # 模型、工具、提示和回调已由调用方配置好，这里只保存现有 Agent 引用。
         self.agent = agent
 
-    async def run(self, user_input: str, *, context: ContextPolicy | None = None) -> str:
+    async def run(
+        self, user_input: str, *, context: ContextPolicy | None = None,
+        tools: ToolPort | None = None,
+    ) -> str:
         """执行一次完整用户请求，原样返回回答，并让原异常向上传播。"""
         # 只委托一次：工具循环与 max_turns 保护都由 Agent.run() 负责。
         # 此处 await 完整请求，避免把一次用户任务误拆成多个模型推理轮次。
-        if context is None:
+        if context is None and tools is None:
             return await self.agent.run(user_input)
 
-        # P1.4：只在本次运行中包装模型端口，工具端口保持原对象。
+        # P1.4 在本次运行中包装模型；P1.8 可注入本次私有工具视图。
+        # 未传 tools 时保留原工具端口，不修改调用方 Registry。
         # Agent 不感知 Context；同一 Agent 不支持并发运行，与既有消息历史边界一致。
         original_ports = self.agent.ports
-        self.agent.ports = RunPorts(ContextModel(original_ports.model, context), original_ports.tools)
+        model = ContextModel(original_ports.model, context) if context is not None else original_ports.model
+        self.agent.ports = RunPorts(model, tools if tools is not None else original_ports.tools)
         try:
             return await self.agent.run(user_input)
         finally:

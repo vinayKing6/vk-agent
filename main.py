@@ -14,10 +14,10 @@ import json
 
 from llm import create_llm_from_env
 from harness import Harness
+from defaults.tools import DefaultTools
 from loop import Agent
 from models import ToolCall
 from runtime.adapters import adapt_ports
-from tools import create_default_tools
 from ui import print_welcome
 
 
@@ -39,14 +39,15 @@ async def _run_async(args: argparse.Namespace) -> None:
     # CLI 是装配入口：选择真实模型与默认工具，再适配成 Loop 的统一端口。
     # 更换能力时可在这里替换端口对象，Agent.run() 的调度流程无需随之修改。
     agent = Agent(
-        ports=adapt_ports(llm, create_default_tools()),
+        ports=adapt_ports(llm),
         max_turns=args.max_turns,
         on_tool_call=_print_tool_call,
         on_tool_result=_print_tool_result,
     )
     # P1.6：CLI 显式选择默认 Prompt + 透传 Context，不改变原有指令和工具。
     # 仅调用 bare(agent) 或 Harness(agent) 时不装默认栈；Loop 无需识别默认组件。
-    harness = Harness.default(agent)
+    # P1.8：默认工具和论文工具经过相同 tools() 登记入口，owner 由装配器赋值。
+    harness = Harness.default(agent).use(DefaultTools)
 
     # 传入了位置参数时走 one-shot 模式：执行一次即退出
     if args.prompt:

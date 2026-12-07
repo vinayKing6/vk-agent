@@ -9,7 +9,8 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from copy import deepcopy
+from dataclasses import dataclass, replace
 import inspect
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Union
@@ -26,6 +27,7 @@ class Tool:
     description: str             # 工具用途说明（直接影响模型何时选择它）
     parameters: dict[str, Any]   # JSON Schema 格式的入参定义
     handler: ToolHandler         # 实际执行的 Python 函数
+    owner: str = "caller"       # P1.8 归属；不发送给模型，也不等同于权限授权
 
     def schema(self) -> dict[str, Any]:
         """导出协议中立的工具 Schema，具体协议转换交给 llm.py 完成。"""
@@ -39,14 +41,35 @@ class Tool:
 class ToolRegistry:
     """工具注册表：管理可用工具、导出 Schema 并安全执行工具调用。"""
 
-    def __init__(self, tools: list[Tool] | None = None) -> None:
+    def __init__(self, tools: list[Tool] | None = None, *, owner: str | None = None) -> None:
         self._tools: dict[str, Tool] = {}
         for tool in tools or []:
-            self.register(tool)
+            self.register(tool, owner=owner)
 
-    def register(self, tool: Tool) -> None:
-        """注册（或按同名覆盖）一个工具。"""
-        self._tools[tool.name] = tool
+    def register(self, tool: Tool, *, owner: str | None = None) -> None:
+        """严格注册：同名报错；装配器传入的 owner 覆盖工具自报的归属。"""
+        if (not isinstance(tool, Tool) or not isinstance(tool.name, str) or not tool.name.strip()
+                or not isinstance(tool.description, str) or not isinstance(tool.parameters, dict)
+                or not callable(tool.handler)):
+            raise ValueError("Tool requires a name, description, parameter schema and callable handler")
+        if tool.name in self._tools:
+            raise ValueError(f"Tool name conflict: {tool.name}")
+        self._tools[tool.name] = replace(tool, parameters=deepcopy(tool.parameters), owner=owner or tool.owner)
+
+    def tools(self) -> tuple[Tool, ...]:
+        """导出定义副本；复制 Schema，保留本次运行 handler 的对象绑定。"""
+        return tuple(replace(tool, parameters=deepcopy(tool.parameters)) for tool in self._tools.values())
+
+    def owners(self) -> dict[str, str]:
+        return {name: tool.owner for name, tool in self._tools.items()}
+
+    def unregister_owner(self, owner: str) -> None:
+        """只注销指定 owner 的定义，不影响同一 Registry 中的其他 owner。"""
+        self._tools = {name: tool for name, tool in self._tools.items() if tool.owner != owner}
+
+    def snapshot(self) -> ToolRegistry:
+        """为当前 Run 固定定义；不复制 handler 所依赖的外部资源。"""
+        return ToolRegistry(list(self.tools()))
 
     def schemas(self) -> list[dict[str, Any]]:
         """导出当前所有已注册工具的 Schema 列表，传给 LLMClient。"""
