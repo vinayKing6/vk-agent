@@ -32,7 +32,7 @@ answer = await runner.run("概括项目结构")
 参考 kitagent 的 `ExecutionEngine` 执行边界划分，本步尚未迁移恢复、事件或结构化结果。
 
 已完成 P1.3 最小扩展入口。CLI 通过 `Harness → DefaultRunner → Agent`
-执行，默认不挂载扩展；也可以在 Python 装配代码中显式启用自己的扩展类：
+执行，用户扩展需要显式挂载；也可以在 Python 装配代码中启用自己的扩展类：
 
 ```python
 from harness import AfterRunEvent, Extension, Harness
@@ -109,13 +109,35 @@ harness.unuse(ContextB)
 answer = await harness.run("任务")  # 恢复提示 A
 ```
 
-第一个显式提供者接管默认透传策略；已有提供者时，未声明 replaces 的第二提供者
+裸 Harness 的第一个显式提供者接管保底透传策略；已有正式提供者时，未声明 replaces 的第二提供者
 在 `use()` 阶段报错，不静默覆盖。配置校验成功后才更新绑定，失败时保留原配置。
 当前只支持 context.policy，其他端口和多端口组合留给后续阶段。
 每次推理先执行选中提供者的 `build()`，再按顺序执行所有已挂载的 `build_request`
 Hook。替换只改变策略槽位，A 若仍挂载，其显式 Hook 继续执行；要移除整个 A，
 需调用 `unuse(ContextA)`。未重写 async build、未声明端口或返回无效请求会报错。
 卸载后重新解析剩余配置，最终可回退到默认透传策略；运行中的快照不随配置切换改变。
+
+已完成 P1.6 默认能力组合，CLI 现使用 `Harness.default(agent)`：
+
+```python
+bare = Harness.bare(agent)        # 不安装 defaults/ 的组件，等价于 Harness(agent)
+default = Harness.default(agent)  # 安装固定 Prompt 渲染器和默认透传 Context
+
+# ContextB 在上例中声明 replaces=("context.policy",)。
+default.use(ContextB)             # 只替换 Context，DefaultPrompt 继续执行
+answer = await default.run("任务")
+default.unuse(ContextB)           # 恢复 DefaultContext，Prompt 保持不变
+```
+
+`defaults/__init__.py` 的不可变类清单是默认组合的唯一装配入口。每个 Harness
+拥有自己的基础绑定表，每次运行新建组件实例；`default()` 本身不创建模型、工具
+或活动组件实例，仍需传入已装配的 Agent。同一个 Agent 不应同时被多个入口并发执行。
+默认请求顺序是 `DefaultPrompt.render → 选中的 Context.build → build_request Hooks`。
+DefaultPrompt 当前只渲染已有 system 的一个固定片段，保持原文（包括空串和空白），
+不覆盖自定义指令；DefaultContext 复用透传算法。bare 不装这两个组件，但不清空
+原 Agent 已有的提示、历史或显式工具。默认栈已有正式 Context 提供者，因此替换
+它需声明 replaces；仅 provides 会报冲突。卸载后从当前 Harness 的基础栈恢复绑定。
+本步不包含 Memory、Skill 或权限默认栈，Prompt 也尚未开放通用端口替换与制品版本管理。
 
 ## 安装与配置
 

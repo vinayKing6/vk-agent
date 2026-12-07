@@ -6,7 +6,7 @@
 >
 > **组织原则**：`runtime/` 放公共执行原语，`defaults/` 放参考机制与基线策略。**一篇论文一个独立入口类，默认一个目录；小实验也可一个 `.py`**。论文的算法、工具、权限、Prompt 和实验配置均留在自己的包内，不按研究维度拆到全局目录。一个类可以实现多个能力接口，接口分离不要求文件或类分离。
 >
-> **文档状态（2026-12-06）**：本文为目标架构。当前已完成 P0、P1.1（最小端口及旧接口适配）、P1.2（默认 Runner 包装层）、P1.3（显式扩展类及成功结束观察回调）、P1.4（Context 请求变换及提示卸载）与 P1.5（context.policy 显式替换），其余目录、类型及 API 仍为待实现设计。前次设计检查覆盖五个本地 `*-proto` 的相关源码；参考实现不等于已迁移，也不构成真实模型效果证据。
+> **文档状态（2026-12-07）**：本文为目标架构。当前已完成 P0、P1.1（最小端口及旧接口适配）、P1.2（默认 Runner 包装层）、P1.3（显式扩展类及成功结束观察回调）、P1.4（Context 请求变换及提示卸载）、P1.5（context.policy 显式替换）与 P1.6（默认 Prompt/Context 组合），其余目录、类型及 API 仍为待实现设计。前次设计检查覆盖五个本地 `*-proto` 的相关源码；参考实现不等于已迁移，也不构成真实模型效果证据。
 
 ## 1. 检查结论与设计约束
 
@@ -23,6 +23,8 @@
 2026-12-06 P1.4 更新：`runtime/ports.py` 新增 `ModelRequest` 与最小 `ContextPolicy.build(request)`，`runtime/context.py` 提供默认透传策略与 `ContextModel` 装饰器。Runner 在一次运行内临时包装模型端口，finally 恢复；Loop 不修改。Harness 接入 `build_request` 请求 Hook 与 `unuse(Class)`，只变换请求副本，卸载后下一次请求不再注入提示。29 项离线测试通过（新增 7 项），覆盖透传、提示可见及卸载、历史/Schema 深拷贝隔离、异常与取消恢复。当前不支持同一 Agent 并发运行，未实现 P1.5 的端口替换表及完整 ContextInput/Services。
 
 2026-12-06 P1.5 更新：`harness.py` 增加仅识别 `context.policy` 的局部绑定表；显式 `provides` 提供能力，`replaces` 同时提供并替换该能力。已有提供者时第二提供者缺少替换声明则在挂载时报错，候选配置校验成功后才更新。选中策略先执行 `build()`，再执行已有请求 Hook；替换只影响端口，不移除其他显式 Hook。卸载时重建绑定，运行快照保持不变。37 项离线测试通过（新增 8 项）。本步不支持其他端口、多端口依赖或完整生命周期。
+
+2026-12-07 P1.6 更新：新增 defaults/ 中的固定 DefaultPrompt 渲染器、DefaultContext 透传组件及不可变类清单。Harness.bare(agent) 保持裸构造，Harness.default(agent) 只负责装配；每次运行新建组件实例。默认请求按 Prompt→Context→请求 Hook 执行，替换 Context 保留 Prompt，卸载后恢复当前基础栈。CLI 使用默认组合，Loop/Runner 无修改。45 项离线测试通过（新增 8 项）。当前仍需显式注入 Agent，尚未实现全部默认能力、通用 PromptPolicy 或多端口扩展。
 
 旧设计的方向可以保留，但必须修正以下问题：
 
@@ -554,7 +556,7 @@ vk-agent/
 | P1.3 第一个空扩展类（已完成，2026-12-06） | harness.py 定义轻量 Extension 与显式 use(Class)，按类逐次构造实例，成功后派发只读 after_run 事件；不做 registry。 | [pi-proto/packages/coding-agent/src/core/extensions/types.ts](pi-proto/packages/coding-agent/src/core/extensions/types.ts) → `ExtensionFactory` | EchoExtension 每个成功任务仅通知一次且不改变回答；类入口先支持 id/hooks，完整 §3.5 契约待后续实现。已通过全部 22 项离线测试（新增 6 项）。 |
 | P1.4 一个 Context 接口（已完成，2026-12-06） | ports.py 增加 ModelRequest/ContextPolicy；context.py 默认透传并装饰模型端口，Harness 接入 build_request 与 unuse。 | [pi-proto/packages/agent/src/types.ts](pi-proto/packages/agent/src/types.ts) → `transformContext` | 提示每次推理可见，卸载后不再注入；Loop 无修改，原历史/Schema 不被编辑。已通过全部 29 项离线测试（新增 7 项），含异常及取消端口恢复。 |
 | P1.5 局部 replace（已完成，2026-12-06） | harness.py 实现仅 context.policy 的绑定表；provides/replaces 声明与 async build 契约校验，候选配置通过后更新。 | [pi-proto/packages/agent/src/types.ts](pi-proto/packages/agent/src/types.ts) → `AgentLoopConfig` | A 的 build 被 B 替换，普通第二提供者报错；卸载恢复前者或默认策略，原 Hook 保留。全部 37 项离线测试通过（新增 8 项）。 |
-| P1.6 默认能力组合 | defaults/ 先放两个占位但有效的默认实现；Harness.default() 只负责装配。 | [tools.py](tools.py) → `create_default_tools` | 替换 Context 时另一个默认提供者仍在；bare 不自动装默认栈。 |
+| P1.6 默认能力组合（已完成，2026-12-07） | defaults/ 的 DefaultPrompt 固定渲染已有指令，DefaultContext 透传；Harness.default(agent) 只装配类，bare 不装默认组件。 | [pi-proto/packages/coding-agent/src/core/system-prompt.ts](pi-proto/packages/coding-agent/src/core/system-prompt.ts) → `buildSystemPromptSections`；此步只取最小固定片段 | 替换 Context 后 Prompt 保留且先执行；卸载恢复默认 Context。bare 保留原 Agent 依赖，45 项离线测试通过（新增 8 项）；未实现全部默认能力。 |
 | P1.7 新增能力与多接口单类 | harness.py 识别 provides，允许同一个实例绑定多个已知接口。 | [pi-proto/packages/agent/src/types.ts](pi-proto/packages/agent/src/types.ts) → `AgentLoopConfig` | 只新增 learning.policy 不移除 skill.policy；必要端口无人消费时给清楚错误。 |
 | P1.8 生命周期与归属 | harness.py 增加 build/close；工具和 Hook 按扩展 owner 登记。 | [tools.py](tools.py) → `ToolRegistry` | 卸载后不残留工具或 Hook；两个 Harness 不共享可变实例。 |
 | P1.9 冲突与组合解释 | harness.py 增加依赖排序、原子多端口冲突检查与 explain_bindings。 | [kitagent-proto/src/agent_runtime/core/engine/base.py](kitagent-proto/src/agent_runtime/core/engine/base.py) → `EngineErrorDetail` | 打印最终端口提供者；循环依赖、半替换多端口论文分别报错；暂不做运行中热重载。 |

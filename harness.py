@@ -5,13 +5,17 @@ ExtensionFactory 与 ExtensionAPI.on：外部提供扩展入口，并显式订�
 本项目按设计 §3.5 使用类入口和 hooks 声明；P1.4 新增 build_request(request)，
 P1.5 仅增加 context.policy 单端口替换；其他端口、目标 SDK 的 trace/services、
 工具注册与资源关闭协议仍未实现。
+P1.6 用中央清单装配默认 Prompt 与 Context；Prompt 目前是固定内置渲染器，
+尚未开放通用 Prompt 扩展声明或完整 PromptPolicy 契约。
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from inspect import iscoroutinefunction
+from typing import Union
 
+from defaults import DEFAULT_COMPONENTS, DefaultPrompt
 from loop import Agent
 from runtime.context import PassThroughContext
 from runtime.ports import ContextPolicy, ModelRequest
@@ -55,14 +59,25 @@ class Extension:
         return request
 
 
+ComponentType = Union[type[Extension], type[PassThroughContext], type[DefaultPrompt]]
+
+
 class _ExtensionContext:
     """把本次扩展的请求 Hook 接到 ContextPolicy.build()，Loop 无需认识 Hook。"""
 
-    def __init__(self, extensions: list[Extension], policy: ContextPolicy) -> None:
+    def __init__(
+        self, extensions: list[Extension], policy: ContextPolicy,
+        prompt: DefaultPrompt | None = None,
+    ) -> None:
         self.extensions = extensions
         self.policy = policy
+        self.prompt = prompt
 
     async def build(self, request: ModelRequest) -> ModelRequest:
+        # P1.6 默认 Prompt 先渲染已有指令，再由 Context 决定模型请求。
+        # bare 不装 Prompt；默认组件的实现留在 defaults/，装配器只组织调用顺序。
+        if self.prompt is not None:
+            request = replace(request, system=self.prompt.render(request.system))
         # 单提供者策略先构造请求，再执行已有的多提供者 Hook 管道。
         # 不串联被替换策略的 build()，也不根据方法名偷偷启用未声明的能力。
         request = await self.policy.build(request)
@@ -88,23 +103,41 @@ class Harness:
         # 保存已挂载的扩展类，而不是扩展实例；每次 run() 时才创建全新的实例，
         # 避免不同请求之间共享扩展的可变状态。
         self._extension_types: list[type[Extension]] = []
-        # 默认透传是保底实现，第一个显式提供者可接管；第二个须声明替换。
-        self._bindings: dict[str, type[Extension] | type[PassThroughContext]] = {
+        # 裸构造只有透传保底；default() 会扩充本实例的基础绑定。
+        # 裸构造的第一个显式提供者可接管保底，default 中的正式提供者须显式替换。
+        self._base_bindings: dict[str, ComponentType] = {
             "context.policy": PassThroughContext,
         }
+        self._bindings = self._base_bindings.copy()
 
-    @staticmethod
+    @classmethod
+    def bare(cls, agent: Agent) -> Harness:
+        """仅使用调用方已装配的 Agent，不安装 defaults/ 中的组件。
+
+        不移除 Agent 原有提示或显式工具；无默认栈不等于清空用户依赖。
+        与已有 Harness(agent) 保持相同行为。
+        """
+        return cls(agent)
+
+    @classmethod
+    def default(cls, agent: Agent) -> Harness:
+        """只装配中央清单中的类，不创建模型、工具或活动组件实例。"""
+        harness = cls.bare(agent)
+        harness._base_bindings.update(DEFAULT_COMPONENTS)
+        harness._bindings = harness._resolve_bindings([])
+        return harness
+
     def _resolve_bindings(
-        extension_types: list[type[Extension]],
-    ) -> dict[str, type[Extension] | type[PassThroughContext]]:
+        self, extension_types: list[type[Extension]],
+    ) -> dict[str, ComponentType]:
         """从候选配置重建局部绑定表，校验失败时不改动现有配置。
 
         借鉴 pi 的 AgentLoopConfig 显式传入策略；冲突与 replaces 规则来自
         本项目设计 §3.3/§3.5，并非 pi 原有的同名替换 API。
         """
-        bindings: dict[str, type[Extension] | type[PassThroughContext]] = {
-            "context.policy": PassThroughContext,
-        }
+        # 从当前 Harness 的基础栈重建，卸载替换者后恢复该栈，而非总回退 bare。
+        # 这是实例方法：default 与 bare 的基础绑定不同，且配置彼此隔离。
+        bindings = self._base_bindings.copy()
         for extension_type in extension_types:
             for field in ("provides", "replaces"):
                 ports = getattr(extension_type, field)
@@ -166,14 +199,17 @@ class Harness:
         """委托完整任务，成功后按挂载顺序各通知一次，最后返回原回答。"""
         # 固定本次挂载快照并构造私有实例；不复用上次请求的扩展可变状态。
         extension_types = tuple(self._extension_types)
-        provider = self._bindings["context.policy"]
-        instances = {extension_type: extension_type() for extension_type in extension_types}
-        extensions = list(instances.values())
+        bindings = self._bindings.copy()
+        # 默认组件和显式扩展都按本次运行构造；清单只保存类，不复用活动实例。
+        factories = dict.fromkeys((*extension_types, *bindings.values()))
+        instances = {factory: factory() for factory in factories}
+        extensions = [instances[extension_type] for extension_type in extension_types]
         # 提供者与自身 Hook 复用同一个本次运行实例；只替换 build 能力，
         # 原提供者若仍挂载，其显式声明的观察/请求 Hook 继续保留。
-        policy = PassThroughContext() if provider is PassThroughContext else instances[provider]
+        policy = instances[bindings["context.policy"]]
+        prompt = instances[bindings["prompt.policy"]] if "prompt.policy" in bindings else None
         # 同一批实例参与请求变换与结束观察，每次模型推理都重新构造请求。
-        answer = await self._runner.run(user_input, context=_ExtensionContext(extensions, policy))
+        answer = await self._runner.run(user_input, context=_ExtensionContext(extensions, policy, prompt))
         event = AfterRunEvent(user_input=user_input, answer=answer)
         for extension in extensions:
             if "after_run" in extension.hooks:

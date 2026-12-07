@@ -44,9 +44,9 @@ async def _run_async(args: argparse.Namespace) -> None:
         on_tool_call=_print_tool_call,
         on_tool_result=_print_tool_result,
     )
-    # P1.3：Harness 内部沿用默认 Runner；未调用 use(Class) 时不加载任何扩展。
-    # 可在此显式挂载自己的扩展类，观察回调由 Harness 派发，Loop 保持不变。
-    harness = Harness(agent)
+    # P1.6：CLI 显式选择默认 Prompt + 透传 Context，不改变原有指令和工具。
+    # 仅调用 bare(agent) 或 Harness(agent) 时不装默认栈；Loop 无需识别默认组件。
+    harness = Harness.default(agent)
 
     # 传入了位置参数时走 one-shot 模式：执行一次即退出
     if args.prompt:
