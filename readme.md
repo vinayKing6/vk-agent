@@ -111,7 +111,7 @@ answer = await harness.run("任务")  # 恢复提示 A
 
 裸 Harness 的第一个显式提供者接管保底透传策略；已有正式提供者时，未声明 replaces 的第二提供者
 在 `use()` 阶段报错，不静默覆盖。配置校验成功后才更新绑定，失败时保留原配置。
-当前只支持 context.policy，其他端口和多端口组合留给后续阶段。
+P1.5 阶段仅支持 context.policy；P1.7 的新增端口与多接口装配见下文。
 每次推理先执行选中提供者的 `build()`，再按顺序执行所有已挂载的 `build_request`
 Hook。替换只改变策略槽位，A 若仍挂载，其显式 Hook 继续执行；要移除整个 A，
 需调用 `unuse(ContextA)`。未重写 async build、未声明端口或返回无效请求会报错。
@@ -137,7 +137,50 @@ DefaultPrompt 当前只渲染已有 system 的一个固定片段，保持原文�
 不覆盖自定义指令；DefaultContext 复用透传算法。bare 不装这两个组件，但不清空
 原 Agent 已有的提示、历史或显式工具。默认栈已有正式 Context 提供者，因此替换
 它需声明 replaces；仅 provides 会报冲突。卸载后从当前 Harness 的基础栈恢复绑定。
-本步不包含 Memory、Skill 或权限默认栈，Prompt 也尚未开放通用端口替换与制品版本管理。
+默认栈仍不包含 Memory、Skill 或权限组件，Prompt 制品版本管理也尚未实现。
+
+已完成 P1.7 新增能力与多接口单类，当前支持以下最小契约：
+
+| 端口 | 实现方法 | 实际消费位置 |
+| --- | --- | --- |
+| `prompt.policy` | 同步 `render(system) -> str` | 每次推理前渲染系统指令 |
+| `context.policy` | 异步 `build(request) -> ModelRequest` | 每次推理前构造请求 |
+| `skill.policy` | 异步 `select(query) -> tuple[str, ...]` | 每个用户任务选择一次文本片段 |
+| `learning.policy` | 异步 `propose(view) -> tuple[LearningProposal, ...]` | 模型任务成功后调用一次 |
+
+`provides` 新增声明的能力，`replaces` 明确接管已有端口；它们不移除未声明的
+其他绑定。只添加 learning.policy 不需要替换 skill.policy。一个类也可同时提供两者：
+
+```python
+from runtime.ports import LearningInput, LearningProposal
+
+class SkillAndLearning(Extension):
+    id = "skill_and_learning"
+    provides = ("skill.policy", "learning.policy")
+
+    async def select(self, query: str) -> tuple[str, ...]:
+        return ("先给出结论，再解释依据。",)
+
+    async def propose(self, view: LearningInput) -> tuple[LearningProposal, ...]:
+        return (LearningProposal(text="检查未来回答是否给出了依据。"),)
+
+harness = Harness.default(agent).use(SkillAndLearning)
+answer = await harness.run("概括项目结构")
+proposals = harness.last_proposals
+```
+
+每次运行一个类只实例化一次，多个端口及它声明的 Hook 都使用该实例；跨运行不复用。
+顺序为 `select（一次）→ render → 注入所选片段 → build → 请求 Hooks → 模型`，
+工具闭环中的每次推理都重建请求副本；成功后 `propose（一次）→ after_run`。
+学习不再借助 after_run 自动触发第二次。所有回调成功后才保存本轮 last_proposals，
+下次运行开始先清空，避免失败后误读旧提案；回答仍返回字符串。
+选择结果、Prompt 和提案都有最小返回值检查，策略异常直接传播，不重试任务。
+
+四个端口都有固定消费位置；例如声明 planning.policy 会在 use() 阶段报缺少
+consumer/interface contract，配置不会半挂载。Skill 目前只是显式策略返回的文本片段，
+不读取 SKILL.md；LearningProposal 只在内存中保存，不执行评测、落盘、采用或发布。
+这些接口不包含完整 Trace/services；默认组合仍只有 Prompt 和 Context。
+本步按槽位局部替换，多端口扩展的原子冲突检查、依赖排序等留给 P1.9。
 
 ## 安装与配置
 

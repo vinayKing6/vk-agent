@@ -4,6 +4,7 @@ P1.1 参考 pi-proto/packages/agent/src/types.ts 的 AgentLoopConfig：
 借鉴从外部显式传入能力的方式；此处仅抽取模型推理与工具执行两个接口。
 P1.4 进一步借鉴 transformContext，增加请求级 ContextPolicy；流式调用和
 convertToLlm 仍不在当前实现范围内。
+P1.7 增加最小 Prompt、Skill 选择、学习输入/提案契约，尚非完整论文 SDK。
 """
 
 from __future__ import annotations
@@ -61,6 +62,42 @@ class ContextPolicy(Protocol):
     """
 
     async def build(self, request: ModelRequest) -> ModelRequest: ...
+
+
+class PromptPolicy(Protocol):
+    """P1.7 最小同步渲染接口，兼容 P1.6 固定渲染器；未引入制品或 services。"""
+
+    def render(self, system: str) -> str: ...
+
+
+class SkillPolicy(Protocol):
+    """每个用户任务选择一次文本片段，由请求构造层注入模型上下文。
+
+    当前仅用于验证能力装配，不读取 SKILL.md、不做目录发现或真实技能检索。
+    """
+
+    async def select(self, query: str) -> tuple[str, ...]: ...
+
+
+@dataclass(frozen=True)
+class LearningInput:
+    """成功任务的只读学习输入；本步只有输入与回答，不是完整 Trace。"""
+
+    user_input: str
+    answer: str
+
+
+@dataclass(frozen=True)
+class LearningProposal:
+    """内存中的文本提案，不代表已评测、已写入或已发布的 Skill。"""
+
+    text: str
+
+
+class LearningPolicy(Protocol):
+    """每个成功任务提出一次建议，仅返回数据，采用与发布留给后续阶段。"""
+
+    async def propose(self, view: LearningInput) -> tuple[LearningProposal, ...]: ...
 
 
 @dataclass

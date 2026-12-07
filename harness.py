@@ -5,20 +5,22 @@ ExtensionFactory 与 ExtensionAPI.on：外部提供扩展入口，并显式订�
 本项目按设计 §3.5 使用类入口和 hooks 声明；P1.4 新增 build_request(request)，
 P1.5 仅增加 context.policy 单端口替换；其他端口、目标 SDK 的 trace/services、
 工具注册与资源关闭协议仍未实现。
-P1.6 用中央清单装配默认 Prompt 与 Context；Prompt 目前是固定内置渲染器，
-尚未开放通用 Prompt 扩展声明或完整 PromptPolicy 契约。
+P1.6 用中央清单装配默认 Prompt 与 Context；P1.7 保持现有渲染调用形状，
+P1.7 开放四个已知端口的最小契约：Prompt、Context、Skill 选择与学习提案。
+Skill/学习仅验证调用链，未实现文件发现、候选存储或真实自进化算法。
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from inspect import iscoroutinefunction
+from types import MappingProxyType
 from typing import Union
 
 from defaults import DEFAULT_COMPONENTS, DefaultPrompt
 from loop import Agent
 from runtime.context import PassThroughContext
-from runtime.ports import ContextPolicy, ModelRequest
+from runtime.ports import ContextPolicy, LearningInput, LearningProposal, ModelRequest, PromptPolicy
 from runtime.runner import DefaultRunner
 
 
@@ -34,7 +36,7 @@ class AfterRunEvent:
 
 
 class Extension:
-    """轻量扩展基类：子类提供非空 id，并显式声明需要的 hooks。
+    """轻量扩展基类：子类提供 id，显式声明端口和需要的 hooks。
 
     hooks 为空时扩展不订阅事件；仅定义同名方法不会自动启用该能力。
     本步只接受无参构造的扩展类，实例在每次 Harness.run() 内创建。
@@ -42,13 +44,25 @@ class Extension:
 
     id: str = ""
     hooks: tuple[str, ...] = ()
-    # P1.5 只识别 context.policy；replaces 同时表示提供该端口，无需重复 provides。
+    # replaces 同时表示提供该端口；不同端口分别绑定，不移除同类的其他能力。
     provides: tuple[str, ...] = ()
     replaces: tuple[str, ...] = ()
 
     async def build(self, request: ModelRequest) -> ModelRequest:
         """Context 提供者需重写本方法；仅声明端口但未实现时会在挂载时报错。"""
         raise NotImplementedError("Context provider must implement build()")
+
+    def render(self, system: str) -> str:
+        """声明 prompt.policy 时实现，沿用 DefaultPrompt 的同步渲染签名。"""
+        raise NotImplementedError("Prompt provider must implement render()")
+
+    async def select(self, query: str) -> tuple[str, ...]:
+        """声明 skill.policy 时实现：返回供本次请求使用的文本片段。"""
+        raise NotImplementedError("Skill provider must implement select()")
+
+    async def propose(self, view: LearningInput) -> tuple[LearningProposal, ...]:
+        """声明 learning.policy 时实现：返回提案，不直接发布或改写当前回答。"""
+        raise NotImplementedError("Learning provider must implement propose()")
 
     async def after_run(self, event: AfterRunEvent) -> None:
         """可选的成功结束观察回调；默认空操作，返回值不参与回答生成。"""
@@ -61,23 +75,40 @@ class Extension:
 
 ComponentType = Union[type[Extension], type[PassThroughContext], type[DefaultPrompt]]
 
+# 固定的接口与消费位置，不是动态插件 registry。每个被接受的端口都有实际调用方：
+# render/build 在请求层，select 在任务前，propose 在成功后。
+# 声明其他名字会在装配时拒绝，避免“注册成功但永远无人调用”的伪能力。
+_PORT_METHODS = MappingProxyType({
+    "prompt.policy": ("render", False),
+    "context.policy": ("build", True),
+    "skill.policy": ("select", True),
+    "learning.policy": ("propose", True),
+})
+
 
 class _ExtensionContext:
     """把本次扩展的请求 Hook 接到 ContextPolicy.build()，Loop 无需认识 Hook。"""
 
     def __init__(
         self, extensions: list[Extension], policy: ContextPolicy,
-        prompt: DefaultPrompt | None = None,
+        prompt: PromptPolicy | None = None, skills: tuple[str, ...] = (),
     ) -> None:
         self.extensions = extensions
         self.policy = policy
         self.prompt = prompt
+        self.skills = skills
 
     async def build(self, request: ModelRequest) -> ModelRequest:
         # P1.6 默认 Prompt 先渲染已有指令，再由 Context 决定模型请求。
         # bare 不装 Prompt；默认组件的实现留在 defaults/，装配器只组织调用顺序。
         if self.prompt is not None:
-            request = replace(request, system=self.prompt.render(request.system))
+            system = self.prompt.render(request.system)
+            if not isinstance(system, str):
+                raise TypeError("PromptPolicy.render() must return str")
+            request = replace(request, system=system)
+        # 选择只发生一次；每次推理从原始请求副本重建，不向历史追加或重复累积。
+        if self.skills:
+            request = replace(request, system="\n\n".join((request.system, *self.skills)))
         # 单提供者策略先构造请求，再执行已有的多提供者 Hook 管道。
         # 不串联被替换策略的 build()，也不根据方法名偷偷启用未声明的能力。
         request = await self.policy.build(request)
@@ -109,6 +140,8 @@ class Harness:
             "context.policy": PassThroughContext,
         }
         self._bindings = self._base_bindings.copy()
+        # 保存本次成功运行的纯数据提案；运行前清空、全部回调成功后才更新。
+        self.last_proposals: tuple[LearningProposal, ...] = ()
 
     @classmethod
     def bare(cls, agent: Agent) -> Harness:
@@ -142,24 +175,34 @@ class Harness:
             for field in ("provides", "replaces"):
                 ports = getattr(extension_type, field)
                 if (not isinstance(ports, tuple)
-                        or any(port != "context.policy" for port in ports)
+                        or any(not isinstance(port, str) or not port for port in ports)
                         or len(set(ports)) != len(ports)):
-                    raise ValueError(f"{extension_type.id}: {field} only supports ('context.policy',) or ()")
-            declares_context = bool(extension_type.provides or extension_type.replaces)
-            implements_build = extension_type.build is not Extension.build
-            if implements_build and not declares_context:
-                raise ValueError(f"{extension_type.id}: build() requires provides/replaces=('context.policy',)")
-            if not declares_context:
-                continue
-            if not implements_build or not iscoroutinefunction(extension_type.build):
-                raise ValueError(f"{extension_type.id}: context.policy requires an implemented async build()")
-            current = bindings["context.policy"]
-            if current is not PassThroughContext and "context.policy" not in extension_type.replaces:
-                raise ValueError(
-                    f"context.policy already provided by {current.id}; "
-                    f"{extension_type.id} must declare replaces=('context.policy',)"
-                )
-            bindings["context.policy"] = extension_type
+                    raise ValueError(f"{extension_type.id}: {field} must be a tuple of unique non-empty port names")
+            ports = tuple(dict.fromkeys((*extension_type.provides, *extension_type.replaces)))
+            for port in ports:
+                if port not in _PORT_METHODS:
+                    raise ValueError(f"{extension_type.id}: required port '{port}' has no consumer/interface contract")
+            # 方法存在不等于启用能力；每个实现仍需声明所属端口。
+            for port, (method_name, asynchronous) in _PORT_METHODS.items():
+                method = getattr(extension_type, method_name)
+                implemented = method is not getattr(Extension, method_name)
+                if implemented and port not in ports:
+                    raise ValueError(f"{extension_type.id}: {method_name}() requires provides/replaces=('{port}',)")
+                if port not in ports:
+                    continue
+                if (not implemented or not callable(method)
+                        or iscoroutinefunction(method) != asynchronous):
+                    kind = "async " if asynchronous else "sync "
+                    raise ValueError(f"{extension_type.id}: {port} requires an implemented {kind}{method_name}()")
+                current = bindings.get(port)
+                # bare 的透传 Context 是保底；其余正式提供者均需显式 replaces。
+                if (current is not None and current is not PassThroughContext
+                        and port not in extension_type.replaces):
+                    raise ValueError(
+                        f"{port} already provided by {current.id}; "
+                        f"{extension_type.id} must declare replaces=('{port}',)"
+                    )
+                bindings[port] = extension_type
         return bindings
 
     def use(self, extension_type: type[Extension]) -> Harness:
@@ -198,6 +241,7 @@ class Harness:
     async def run(self, user_input: str) -> str:
         """委托完整任务，成功后按挂载顺序各通知一次，最后返回原回答。"""
         # 固定本次挂载快照并构造私有实例；不复用上次请求的扩展可变状态。
+        self.last_proposals = ()
         extension_types = tuple(self._extension_types)
         bindings = self._bindings.copy()
         # 默认组件和显式扩展都按本次运行构造；清单只保存类，不复用活动实例。
@@ -208,12 +252,27 @@ class Harness:
         # 原提供者若仍挂载，其显式声明的观察/请求 Hook 继续保留。
         policy = instances[bindings["context.policy"]]
         prompt = instances[bindings["prompt.policy"]] if "prompt.policy" in bindings else None
+        skills = ()
+        if "skill.policy" in bindings:
+            skills = await instances[bindings["skill.policy"]].select(user_input)
+            if (not isinstance(skills, tuple)
+                    or any(not isinstance(text, str) or not text.strip() for text in skills)):
+                raise TypeError("SkillPolicy.select() must return tuple[str, ...] with non-empty text")
         # 同一批实例参与请求变换与结束观察，每次模型推理都重新构造请求。
-        answer = await self._runner.run(user_input, context=_ExtensionContext(extensions, policy, prompt))
+        answer = await self._runner.run(user_input, context=_ExtensionContext(extensions, policy, prompt, skills))
+        proposals: tuple[LearningProposal, ...] = ()
+        if "learning.policy" in bindings:
+            # 学习有自己的消费入口，不再由 after_run 自动重复调用；仅返回内存提案。
+            proposals = await instances[bindings["learning.policy"]].propose(LearningInput(user_input, answer))
+            if (not isinstance(proposals, tuple)
+                    or any(not isinstance(item, LearningProposal) or not isinstance(item.text, str)
+                           or not item.text.strip() for item in proposals)):
+                raise TypeError("LearningPolicy.propose() must return tuple[LearningProposal, ...] with non-empty text")
         event = AfterRunEvent(user_input=user_input, answer=answer)
         for extension in extensions:
             if "after_run" in extension.hooks:
                 # 每个用户任务通知一次，不随工具轮次重复；回调返回值不覆盖回答。
                 # 回调异常直接传播，后续观察者不再执行；不重试已完成的任务。
                 await extension.after_run(event)
+        self.last_proposals = proposals
         return answer
