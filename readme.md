@@ -283,6 +283,33 @@ effects 未知时为 None，`has_resource_resolver=False` 表示没有声明解�
 执行时自动调用它；Schema 入参校验、资源规范化、权限审批分别在后续步骤接入。
 声明是工具作者提供的信息，不构成沙箱或执行授权，现有执行行为保持不变。
 
+已完成 P2.2 工具入参 Schema 校验。新增运行依赖 `jsonschema` 与 `referencing`，
+更新代码后先执行 `python -m pip install -r requirements.txt`。
+实现位于约定的 `runtime/gateways.py`：注册工具时检查 Schema 定义，调用工具时
+先校验参数，失败则直接返回 `schema_error` 字符串结果，不进入 handler。
+Registry 的直接调用和适配器都有校验；通过 Harness 使用的自定义 ToolPort 也会
+按本次公开的 Schema 校验后再转发。直接注入裸 Agent 的任意 ToolPort 仍需自行履行执行契约。
+
+```python
+call = ToolCall("c1", "read_file", {"file_path": 42})
+result = await tool_port.execute(call)
+# JSON 字符串结果示意：
+# {"error": "schema_error", "tool_call_id": "c1", "tool_name": "read_file",
+#  "message": "42 is not of type 'string'", "path": ["file_path"]}
+```
+
+Loop 沿用原接口写回错误和 tool_call_id，模型可以修正后再次调用；没有重试工具执行。
+Registry 直接 execute 可用 `tool_call_id=` 传入 ID，不传时诊断字段为 null。
+校验不会把字符串数字转成数值，也不会注入 default。支持缺省或显式 Draft 2020-12，
+包括 required、类型、嵌套对象/数组、约束、组合与本地 `$defs/$ref`；其他显式方言拒绝。
+format 保持默认注解语义，未启用额外格式断言。外部引用不自动检索，无法解析则失败，
+不会绕过校验执行。Python 非 JSON 值、NaN/Infinity 和非对象顶层参数会拒绝。
+
+额外字段按 JSON Schema 的 additionalProperties 规则处理；默认三个工具显式设为 false。
+Schema 导出与编译都使用副本，快照内校验规则和模型看到的声明保持一致。
+合法参数的原同步/异步 handler、未知工具与运行错误语义保持兼容。
+本步尚不调用 resource_resolver，也不做路径授权、审批、预算或恢复；合法参数不代表有权执行。
+
 ## 安装与配置
 
 在项目根目录执行（需要 Python 3.10 或更高版本）：

@@ -48,9 +48,9 @@ class ToolRegistryAdapter:
         return ToolRegistryAdapter(self.registry.snapshot())
 
     async def execute(self, call: ToolCall) -> str:
-        # Registry 只需名称和参数；调用 ID 由 Loop 用于关联 tool 结果消息。
+        # 名称和参数用于执行，ID 透传给 Schema 错误；Loop 仍用同一 ID 关联结果。
         # 同步/异步 handler、未知工具及异常转错误文本的行为继续由 Registry 负责。
-        return await self.registry.execute(call.name, call.arguments)
+        return await self.registry.execute(call.name, call.arguments, tool_call_id=call.id)
 
 
 def adapt_ports(llm: LLMClient, tools: ToolRegistry | None = None) -> RunPorts:

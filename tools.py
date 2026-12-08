@@ -16,9 +16,11 @@ import inspect
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Union
 
+from runtime.gateways import ToolArgumentSchema
+
 # 工具处理函数既可以是普通同步函数，也可以是 async 异步函数
 ToolHandler = Callable[..., Union[str, Awaitable[str]]]
-# P2.1 只描述接口；参数校验、规范化资源和权限裁决分别在后续步骤接入。
+# P2.1 描述接口，P2.2 只校验参数；规范化资源和权限裁决留给后续步骤。
 ResourceResolver = Callable[[dict[str, Any]], tuple[str, ...]]
 EFFECT_NAMES = frozenset({"read", "write", "exec", "network", "message"})
 
@@ -75,6 +77,7 @@ class ToolRegistry:
 
     def __init__(self, tools: list[Tool] | None = None, *, owner: str | None = None) -> None:
         self._tools: dict[str, Tool] = {}
+        self._argument_schemas: dict[str, ToolArgumentSchema] = {}
         for tool in tools or []:
             self.register(tool, owner=owner)
 
@@ -86,7 +89,11 @@ class ToolRegistry:
             raise ValueError("Tool requires a name, description, parameter schema and callable handler")
         if tool.name in self._tools:
             raise ValueError(f"Tool name conflict: {tool.name}")
-        self._tools[tool.name] = replace(tool, parameters=deepcopy(tool.parameters), owner=owner or tool.owner)
+        definition = replace(tool, parameters=deepcopy(tool.parameters), owner=owner or tool.owner)
+        argument_schema = ToolArgumentSchema(definition.parameters)
+        # 定义和 Schema 均通过检查才提交，不留下半注册工具。
+        self._tools[tool.name] = definition
+        self._argument_schemas[tool.name] = argument_schema
 
     def tools(self) -> tuple[Tool, ...]:
         """导出定义副本；复制 Schema，保留本次运行 handler 的对象绑定。"""
@@ -102,6 +109,7 @@ class ToolRegistry:
     def unregister_owner(self, owner: str) -> None:
         """只注销指定 owner 的定义，不影响同一 Registry 中的其他 owner。"""
         self._tools = {name: tool for name, tool in self._tools.items() if tool.owner != owner}
+        self._argument_schemas = {name: schema for name, schema in self._argument_schemas.items() if name in self._tools}
 
     def snapshot(self) -> ToolRegistry:
         """为当前 Run 固定定义；不复制 handler 所依赖的外部资源。"""
@@ -109,13 +117,18 @@ class ToolRegistry:
 
     def schemas(self) -> list[dict[str, Any]]:
         """导出当前所有已注册工具的 Schema 列表，传给 LLMClient。"""
-        return [tool.schema() for tool in self._tools.values()]
+        return deepcopy([tool.schema() for tool in self._tools.values()])
 
-    async def execute(self, name: str, arguments: dict[str, Any]) -> str:
+    async def execute(self, name: str, arguments: dict[str, Any], *, tool_call_id: str | None = None) -> str:
         """按名称查找并执行工具；任何异常都转为错误文本回传给模型，不中断主循环。"""
         tool = self._tools.get(name)
         if tool is None:
             return f"Error: unknown tool '{name}'"
+        failure = self._argument_schemas[name].validate(
+            arguments, tool_name=name, tool_call_id=tool_call_id,
+        )
+        if failure is not None:
+            return failure.to_text()
         try:
             result = tool.handler(**arguments)
             # 统一兼容同步函数与 async 异步函数
@@ -181,6 +194,7 @@ def create_default_tools() -> ToolRegistry:
                         "file_path": {"type": "string", "description": "Path to the file"},
                     },
                     "required": ["file_path"],
+                    "additionalProperties": False,
                 },
                 handler=_read_file,
                 effects=frozenset({"read"}),
@@ -195,6 +209,7 @@ def create_default_tools() -> ToolRegistry:
                         "content": {"type": "string", "description": "Full text content to write"},
                     },
                     "required": ["file_path", "content"],
+                    "additionalProperties": False,
                 },
                 handler=_write_file,
                 effects=frozenset({"write"}),
@@ -209,6 +224,7 @@ def create_default_tools() -> ToolRegistry:
                         "timeout": {"type": "number", "description": "Timeout in seconds (default 30)"},
                     },
                     "required": ["command"],
+                    "additionalProperties": False,
                 },
                 handler=_run_shell,
                 # 任意 Shell 命令可能读写文件、启动进程或联网，不伪装成完整已知效果集。

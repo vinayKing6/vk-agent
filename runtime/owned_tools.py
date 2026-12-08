@@ -4,6 +4,7 @@ from copy import deepcopy
 
 from models import ToolCall
 from runtime.ports import ToolPort
+from runtime.gateways import ToolArgumentSchema
 from tools import Tool, ToolRegistry
 
 
@@ -17,6 +18,10 @@ class OwnedToolPort:
         self._names = [schema["name"] for schema in self._schemas]
         if len(set(self._names)) != len(self._names):
             raise ValueError("Tool name conflict in caller schemas")
+        # 自定义 ToolPort 也不能通过这层入口绕过已公开的参数 Schema。
+        self._argument_schemas = {
+            schema["name"]: ToolArgumentSchema(schema["parameters"]) for schema in self._schemas
+        }
         owners = getattr(self._base, "owners", None)
         self._owners = owners() if owners is not None else {name: "caller" for name in self._names}
         metadata = getattr(self._base, "metadata", None)
@@ -57,8 +62,13 @@ class OwnedToolPort:
         if self.closed:
             raise RuntimeError("Tool port is closed")
         if call.name in self._registry.owners():
-            return await self._registry.execute(call.name, call.arguments)
+            return await self._registry.execute(call.name, call.arguments, tool_call_id=call.id)
         if call.name in self._names:
+            failure = self._argument_schemas[call.name].validate(
+                call.arguments, tool_name=call.name, tool_call_id=call.id,
+            )
+            if failure is not None:
+                return failure.to_text()
             return await self._base.execute(call)
         return f"Error: unknown tool '{call.name}'"
 
@@ -70,5 +80,6 @@ class OwnedToolPort:
         self._metadata.clear()
         self._schemas.clear()
         self._names.clear()
+        self._argument_schemas.clear()
         self._base = None
         self.closed = True
