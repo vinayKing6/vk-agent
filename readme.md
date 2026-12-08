@@ -49,7 +49,7 @@ answer = await harness.run("概括项目结构")
 ```
 
 `use()` 接收无参构造的扩展类，保存到当前 Harness 的局部配置列表；每次 `run()`
-新建扩展实例，成功完成整个任务后按挂载顺序各通知一次。`after_run` 只接收包含
+新建扩展实例，成功完成整个任务后按解析顺序各通知一次。`after_run` 只接收包含
 输入和回答的只读事件，返回值不会替换回答；未在 `hooks` 声明的方法不触发。
 Loop 异常时不发送成功通知；回调异常向上传播并停止后续回调，不重试已完成任务。
 这是 §3.5 类入口的第一步；trace/services 与自动发现仍未实现，生命周期见 P1.8，
@@ -78,7 +78,7 @@ harness.unuse(ChineseHint)  # 下一次请求不再注入提示
 临时提示不会直接写入 `agent.messages` 或 `agent.system_prompt`。模型生成的回答
 仍正常保存，因此已生成的历史内容不会因卸载扩展而被删除。
 `build_request` 可与 `after_run` 同时声明，并使用同一个本次运行实例；前者每次推理
-执行，后者每个成功任务执行一次。多个请求 Hook 按挂载顺序组合，这不是 P1.5 的
+执行，后者每个成功任务执行一次。多个请求 Hook 按解析顺序组合，这不是 P1.5 的
 单端口提供者替换。`unuse(Class)` 更新下次运行配置，活动会话的工具注销和资源释放由 close 负责。
 策略异常或无效返回值会使请求失败；Runner 在成功、异常和取消时恢复原端口。
 同一 Agent/Harness 当前仅支持串行运行。直接使用 Runner 时也可显式传入策略：
@@ -180,7 +180,7 @@ proposals = harness.last_proposals
 consumer/interface contract，配置不会半挂载。Skill 目前只是显式策略返回的文本片段，
 不读取 SKILL.md；LearningProposal 只在内存中保存，不执行评测、落盘、采用或发布。
 这些接口不包含完整 Trace/services；默认组合仍只有 Prompt 和 Context。
-本步按槽位局部替换，多端口扩展的原子冲突检查、依赖排序等留给 P1.9。
+P1.7 的多端口局部替换已在 P1.9 加入原子组合校验，规则见下文。
 
 已完成 P1.8 生命周期与归属。原来的 `await harness.run("任务")` 现在自动完成
 `build → 执行 → close`，也可显式控制单次会话：
@@ -213,6 +213,46 @@ CLI 显式挂载 `defaults.tools.DefaultTools`，其 tools() 复用原三个文�
 不会额外替调用方选择模型和工具。调用方 Registry 不被修改，Registry 适配器提供
 本次定义快照；自定义 ToolPort 固定名称与 Schema，其后端状态仍由调用方负责。
 owner 是归属信息，不代表权限授权；effects、审批、沙箱等仍在 P2 后续步骤实现。
+
+已完成 P1.9 冲突与组合解释。扩展可声明下列元数据，目标均为组件 id：
+
+```python
+class Reviewer(Extension):
+    id = "reviewer"
+    version = "1.0.0"
+    requires = ("catalog",)  # 目标必须存在且最终活动，同时先于本扩展构造
+    after = ("catalog",)     # 排序要求，目标需存在于配置中
+    before = ()              # 本扩展先于这些目标
+    conflicts = ()           # 不可同时活动的组件 id
+    splittable = False       # 多端口包默认不可拆分
+```
+
+`use(A, B)` / `unuse(A, B)` 支持整批校验后提交。互相引用时需一起挂载；缺少依赖、
+顺序目标、重复 id、声明冲突或循环依赖均会在构造前报错，原配置保持有效。
+构造和 Hook 使用稳定拓扑顺序，同级按 id 排序，close 反向执行；不再依赖挂载顺序。
+普通端口提供者先于显式替换者；多个显式替换者无额外顺序时也按 id 排序，可用
+before/after 明确先后。策略本身的调用阶段仍固定为选择→渲染/请求构造→学习→观察。
+
+多端口扩展默认只能全部生效或全部被替换：仅替换其中一个端口会报 partial_replacement。
+原扩展显式声明 splittable=True 才允许保留其他能力；全端口被替换的不可拆分包
+进入休眠，本次不构造它，不登记它的工具和 Hook。配置仍保留该类，卸载替换者可恢复。
+单端口扩展被替换后继续保留显式 Hook 的既有行为不变。依赖休眠包会被拒绝。
+
+```python
+report = harness.explain_bindings()
+print(report["context.policy"])
+# {'provider': 'my_context', 'version': '1.0.0',
+#  'reason': 'replaces default.context',
+#  'history': ('default.context', 'my_context')}
+
+async with await harness.build() as run:
+    print(run.explain_bindings())  # 本次快照，后续配置修改不改变它
+    answer = await run.run("任务")
+```
+
+报告是纯数据副本，关闭后仍可核对。`AssemblyError` 兼容 ValueError，并提供
+`error.detail.code/message/extensions/ports` 和 `as_dict()`，便于区分依赖、冲突与契约错误。
+version 当前用于报告，不代表已实现版本范围求解、API 迁移、持久 Spec 或运行中热重载。
 
 ## 安装与配置
 

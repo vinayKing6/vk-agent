@@ -10,6 +10,7 @@ class DefaultPrompt:
     """保持调用方提供的指令原文；不覆盖自定义提示或为裸 Agent 增加内容。"""
 
     id = "default.prompt"
+    version = "0.1.0"
 
     def render(self, system: str) -> str:
         # 当前只有一个片段，渲染结果与原文一致（包括空串和首尾空白）。

@@ -8,11 +8,13 @@ P1.7 开放四个已知端口的最小契约：Prompt、Context、Skill 选择�
 Skill/学习仅验证调用链，未实现文件发现、候选存储或真实自进化算法。
 P1.8 增加运行会话 build/close、tools() 与按 owner 登记的工具/Hook；
 生命周期与工具形状参考 pi 的 ToolDefinition，资源作用域是本项目最小实现。
+P1.9 在构造前解析稳定依赖顺序与原子组合，并提供纯数据绑定报告。
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from copy import deepcopy
 from inspect import iscoroutinefunction
 from types import MappingProxyType
 from typing import Union
@@ -20,6 +22,7 @@ from typing import Union
 from defaults import DEFAULT_COMPONENTS, DefaultPrompt
 from loop import Agent
 from runtime.context import PassThroughContext
+from runtime.assembly import AssemblyError, active_factories, explain, resolve_order
 from runtime.owned_tools import OwnedToolPort
 from runtime.ports import ContextPolicy, LearningInput, LearningProposal, ModelRequest, PromptPolicy
 from runtime.runner import DefaultRunner
@@ -45,6 +48,13 @@ class Extension:
     """
 
     id: str = ""
+    version: str = "0.1.0"
+    # P1.9：这些名字引用组件 id；requires 同时要求其最终处于活动状态。
+    requires: tuple[str, ...] = ()
+    before: tuple[str, ...] = ()
+    after: tuple[str, ...] = ()
+    conflicts: tuple[str, ...] = ()
+    splittable: bool = False
     hooks: tuple[str, ...] = ()
     # replaces 同时表示提供该端口；不同端口分别绑定，不移除同类的其他能力。
     provides: tuple[str, ...] = ()
@@ -187,36 +197,36 @@ class Harness:
                 if (not isinstance(ports, tuple)
                         or any(not isinstance(port, str) or not port for port in ports)
                         or len(set(ports)) != len(ports)):
-                    raise ValueError(f"{extension_type.id}: {field} must be a tuple of unique non-empty port names")
+                    raise AssemblyError("invalid_metadata", f"{extension_type.id}: {field} must be a tuple of unique non-empty port names")
             ports = tuple(dict.fromkeys((*extension_type.provides, *extension_type.replaces)))
             for port in ports:
                 if port not in _PORT_METHODS:
-                    raise ValueError(f"{extension_type.id}: required port '{port}' has no consumer/interface contract")
+                    raise AssemblyError("unsupported_port", f"{extension_type.id}: required port '{port}' has no consumer/interface contract", extensions=(extension_type.id,), ports=(port,))
             # 方法存在不等于启用能力；每个实现仍需声明所属端口。
             for port, (method_name, asynchronous) in _PORT_METHODS.items():
                 method = getattr(extension_type, method_name)
                 implemented = method is not getattr(Extension, method_name)
                 if implemented and port not in ports:
-                    raise ValueError(f"{extension_type.id}: {method_name}() requires provides/replaces=('{port}',)")
+                    raise AssemblyError("invalid_contract", f"{extension_type.id}: {method_name}() requires provides/replaces=('{port}',)")
                 if port not in ports:
                     continue
                 if (not implemented or not callable(method)
                         or iscoroutinefunction(method) != asynchronous):
                     kind = "async " if asynchronous else "sync "
-                    raise ValueError(f"{extension_type.id}: {port} requires an implemented {kind}{method_name}()")
+                    raise AssemblyError("invalid_contract", f"{extension_type.id}: {port} requires an implemented {kind}{method_name}()")
                 current = bindings.get(port)
                 # bare 的透传 Context 是保底；其余正式提供者均需显式 replaces。
                 if (current is not None and current is not PassThroughContext
                         and port not in extension_type.replaces):
-                    raise ValueError(
+                    raise AssemblyError("provider_conflict",
                         f"{port} already provided by {current.id}; "
                         f"{extension_type.id} must declare replaces=('{port}',)"
                     )
                 bindings[port] = extension_type
         return bindings
 
-    def use(self, extension_type: type[Extension]) -> Harness:
-        """显式挂载扩展类并返回自身以便链式调用，此时不创建扩展实例。"""
+    def _validate_extension(self, extension_type: type[Extension]) -> None:
+        """仅校验类形状；整份候选配置由解析器统一校验。"""
         if not isinstance(extension_type, type) or not issubclass(extension_type, Extension):
             raise TypeError("use() requires an Extension class, not an instance")
         if not isinstance(extension_type.id, str) or not extension_type.id.strip():
@@ -227,32 +237,72 @@ class Harness:
                 or any(hook not in ("after_run", "build_request") for hook in hooks)
                 or len(set(hooks)) != len(hooks)):
             raise ValueError("Only unique after_run/build_request hooks are supported")
-        if extension_type in self._extension_types:
-            raise ValueError("Extension class is already mounted")
-        if any(item.id == extension_type.id for item in self._extension_types):
-            raise ValueError(f"Duplicate extension owner: {extension_type.id}")
         for method_name, asynchronous in (("tools", False), ("close", True)):
             method = getattr(extension_type, method_name)
             if not callable(method) or iscoroutinefunction(method) != asynchronous:
                 raise ValueError(f"{extension_type.id}: invalid lifecycle method {method_name}()")
-        candidate = [*self._extension_types, extension_type]
-        bindings = self._resolve_bindings(candidate)
+
+    def _resolve_configuration(self, candidate):
+        # 先校验端口形状，避免非法元数据进入图解析器；不保存这次临时绑定。
+        for factory in candidate:
+            self._validate_extension(factory)
+        # 先独立校验声明，再解析完整顺序，避免先挂载的替换者被错误拒绝。
+        self._validate_port_shapes(candidate)
+        ordered = resolve_order(candidate, self._base_bindings)
+        extension_set = set(candidate)
+        ordered_extensions = tuple(factory for factory in ordered if factory in extension_set)
+        bindings = self._resolve_bindings(ordered_extensions)
+        factories = active_factories(ordered, candidate, bindings)
+        active_extensions = tuple(factory for factory in factories if factory in extension_set)
+        return bindings, factories, active_extensions, explain(self._base_bindings, ordered_extensions)
+
+    def _validate_port_shapes(self, candidate):
+        # 这里只检查端口声明形状，避免 set/图算法处理非法值。
+        # 方法契约与真正的提供者冲突在完整排序后统一校验。
+        for factory in candidate:
+            for field in ("provides", "replaces"):
+                ports = getattr(factory, field)
+                if (not isinstance(ports, tuple)
+                        or any(not isinstance(port, str) or not port for port in ports)
+                        or len(set(ports)) != len(ports)):
+                    raise AssemblyError("invalid_metadata", f"{factory.id}: {field} must contain unique port names")
+                for port in ports:
+                    if port not in _PORT_METHODS:
+                        raise AssemblyError("unsupported_port", f"{factory.id}: required port '{port}' has no consumer/interface contract", extensions=(factory.id,), ports=(port,))
+
+    def use(self, *extension_types: type[Extension]) -> Harness:
+        """原子挂载一个或多个类；有相互依赖时 use(A, B) 一起解析。"""
+        if not extension_types:
+            raise ValueError("use() requires at least one Extension class")
+        for factory in extension_types:
+            self._validate_extension(factory)
+        candidate = [*self._extension_types, *extension_types]
+        if len(set(candidate)) != len(candidate):
+            raise AssemblyError("duplicate_id", "Extension class is already mounted")
+        bindings, _, _, _ = self._resolve_configuration(candidate)
         self._extension_types = candidate
         self._bindings = bindings
         return self
 
-    def unuse(self, extension_type: type[Extension]) -> Harness:
+    def unuse(self, *extension_types: type[Extension]) -> Harness:
         """从局部配置移除类，下一次运行不再创建它；当前运行使用的快照不受影响。
 
         下一次 build 不再登记该 owner 的工具或 Hook；已构建的 Run 独立关闭资源。
         """
         # 重放剩余配置，使卸载 B 后恢复 A；若 A 也已卸载则回退到默认策略。
+        if not extension_types:
+            raise ValueError("unuse() requires at least one Extension class")
         candidate = self._extension_types.copy()
-        candidate.remove(extension_type)
-        bindings = self._resolve_bindings(candidate)
+        for extension_type in extension_types:
+            candidate.remove(extension_type)
+        bindings, _, _, _ = self._resolve_configuration(candidate)
         self._extension_types = candidate
         self._bindings = bindings
         return self
+
+    def explain_bindings(self):
+        """返回下一次构建的端口→提供者/版本/原因/替换链，不创建任何实例。"""
+        return deepcopy(self._resolve_configuration(self._extension_types)[3])
 
     async def build(self) -> HarnessRun:
         """构造一次任务的私有会话；显式使用时调用方需 close 或使用 async with。
@@ -263,7 +313,8 @@ class Harness:
         if self._active_run is not None:
             raise RuntimeError("Harness already has an open run; close it before building another")
         self.last_proposals = ()
-        run = HarnessRun(self, tuple(self._extension_types), self._bindings.copy())
+        bindings, factories, extensions, report = self._resolve_configuration(self._extension_types)
+        run = HarnessRun(self, extensions, bindings, factories, report)
         self._active_run = run
         try:
             run._prepare()
@@ -303,10 +354,12 @@ class HarnessRun:
     同一 Harness 只允许一个打开的 Run，同一 Agent 仍不支持跨 Harness 并发执行。
     """
 
-    def __init__(self, harness: Harness, extension_types, bindings) -> None:
+    def __init__(self, harness: Harness, extension_types, bindings, factories, report) -> None:
         self._harness = harness
         self._extension_types = extension_types
         self._bindings = bindings
+        self._factories = factories
+        self._binding_report = deepcopy(report)
         self._instances = {}
         self._components = []
         self._hooks: dict[str, dict[str, Extension]] = {}
@@ -317,6 +370,10 @@ class HarnessRun:
     @property
     def closed(self) -> bool:
         return self._state == "closed"
+
+    def explain_bindings(self):
+        """本次已解析的报告；后续 use/unuse 不改动它，关闭后仍可核对。"""
+        return deepcopy(self._binding_report)
 
     @property
     def tool_owners(self) -> dict[str, str]:
@@ -329,7 +386,7 @@ class HarnessRun:
 
     def _prepare(self) -> None:
         self._tools = OwnedToolPort(self._harness._runner.agent.ports.tools)
-        factories = dict.fromkeys((*self._extension_types, *self._bindings.values()))
+        factories = self._factories
         owners = set()
         # 构造前固定声明，use/unuse 仅影响后续 build，不热改当前会话。
         declarations = [(factory, getattr(factory, "id", "runtime.context"),

@@ -144,6 +144,8 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
 
                 class Broken(Extension):
                     id = "broken"
+                    # P1.9 不再依赖挂载顺序，显式表达测试需要的构造先后。
+                    after = ("first",)
 
                     def __init__(self):
                         if stage == "constructor":
@@ -178,6 +180,7 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
 
                 class BrokenClose(Extension):
                     id = "broken_close"
+                    after = ("first",)
 
                     async def close(self):
                         events.append("broken")

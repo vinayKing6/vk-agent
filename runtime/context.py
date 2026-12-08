@@ -15,6 +15,9 @@ from runtime.ports import ContextPolicy, ModelPort, ModelRequest
 class PassThroughContext:
     """最小默认策略：原样返回收到的请求，不增加提示或裁剪消息。"""
 
+    id = "runtime.context"
+    version = "0.1.0"
+
     async def build(self, request: ModelRequest) -> ModelRequest:
         return request
 
