@@ -19,6 +19,14 @@ class OwnedToolPort:
             raise ValueError("Tool name conflict in caller schemas")
         owners = getattr(self._base, "owners", None)
         self._owners = owners() if owners is not None else {name: "caller" for name in self._names}
+        metadata = getattr(self._base, "metadata", None)
+        self._metadata = deepcopy(metadata()) if metadata is not None else {}
+        # 兼容旧的自定义 ToolPort：没有声明就保留未知，不通过名称推断副作用。
+        for name in self._names:
+            self._metadata.setdefault(name, {
+                "owner": self._owners.get(name, "caller"), "effects": None,
+                "has_resource_resolver": False,
+            })
         self._registry = ToolRegistry()
         self.closed = False
 
@@ -36,6 +44,9 @@ class OwnedToolPort:
 
     def owners(self) -> dict[str, str]:
         return {**self._owners, **self._registry.owners()}
+
+    def metadata(self):
+        return deepcopy({**self._metadata, **self._registry.metadata()})
 
     def schemas(self):
         if self.closed:
@@ -56,6 +67,7 @@ class OwnedToolPort:
         for owner in set(self._registry.owners().values()):
             self._registry.unregister_owner(owner)
         self._owners.clear()
+        self._metadata.clear()
         self._schemas.clear()
         self._names.clear()
         self._base = None

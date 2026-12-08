@@ -2,6 +2,7 @@
 
 设计要点：
 - Tool 只描述“工具长什么样（Schema）”以及“怎么执行（handler）”。
+- P2.1 增加与模型 Schema 分开的 owner/effects/资源解析器声明，缺省语义保持未知。
 - ToolRegistry 负责统一导出 Schema 给模型，并在执行时兜底捕获异常——
   把错误以字符串形式返回给模型，而不是直接抛异常崩掉整个 Agent 循环，让模型有机会自我修正。
 """
@@ -17,6 +18,9 @@ from typing import Any, Awaitable, Callable, Union
 
 # 工具处理函数既可以是普通同步函数，也可以是 async 异步函数
 ToolHandler = Callable[..., Union[str, Awaitable[str]]]
+# P2.1 只描述接口；参数校验、规范化资源和权限裁决分别在后续步骤接入。
+ResourceResolver = Callable[[dict[str, Any]], tuple[str, ...]]
+EFFECT_NAMES = frozenset({"read", "write", "exec", "network", "message"})
 
 
 @dataclass
@@ -28,6 +32,34 @@ class Tool:
     parameters: dict[str, Any]   # JSON Schema 格式的入参定义
     handler: ToolHandler         # 实际执行的 Python 函数
     owner: str = "caller"       # P1.8 归属；不发送给模型，也不等同于权限授权
+    effects: frozenset[str] | None = None
+    resource_resolver: ResourceResolver | None = None
+
+    def __post_init__(self) -> None:
+        """检查定义元数据，而非模型调用参数；不调用 handler 或资源解析器。
+
+        None 表示 effects 未声明，绝不能当作只读；空集合明确声明无副作用。
+        接受 set 便于扩展编写，立即复制为 frozenset，避免外部修改原集合。
+        """
+        if not isinstance(self.owner, str) or not self.owner.strip():
+            raise ValueError("Tool owner must be a non-empty string")
+        if self.effects is not None:
+            if (not isinstance(self.effects, (set, frozenset))
+                    or any(not isinstance(effect, str) or effect not in EFFECT_NAMES for effect in self.effects)):
+                raise ValueError("Tool effects must be None or a set of read/write/exec/network/message")
+            self.effects = frozenset(self.effects)
+        if self.resource_resolver is not None and (
+            not callable(self.resource_resolver) or inspect.iscoroutinefunction(self.resource_resolver)
+        ):
+            raise ValueError("Tool resource_resolver must be a synchronous callable or None")
+
+    def metadata(self) -> dict[str, Any]:
+        """诊断副本，与发给模型的 Schema 分开；声明不代表执行安全或已获授权。"""
+        return {
+            "owner": self.owner,
+            "effects": sorted(self.effects) if self.effects is not None else None,
+            "has_resource_resolver": self.resource_resolver is not None,
+        }
 
     def schema(self) -> dict[str, Any]:
         """导出协议中立的工具 Schema，具体协议转换交给 llm.py 完成。"""
@@ -62,6 +94,10 @@ class ToolRegistry:
 
     def owners(self) -> dict[str, str]:
         return {name: tool.owner for name, tool in self._tools.items()}
+
+    def metadata(self) -> dict[str, dict[str, Any]]:
+        """缺失声明保留为 None/False，不根据工具名或 Schema 补成安全结论。"""
+        return {name: tool.metadata() for name, tool in self._tools.items()}
 
     def unregister_owner(self, owner: str) -> None:
         """只注销指定 owner 的定义，不影响同一 Registry 中的其他 owner。"""
@@ -147,6 +183,7 @@ def create_default_tools() -> ToolRegistry:
                     "required": ["file_path"],
                 },
                 handler=_read_file,
+                effects=frozenset({"read"}),
             ),
             Tool(
                 name="write_file",
@@ -160,6 +197,7 @@ def create_default_tools() -> ToolRegistry:
                     "required": ["file_path", "content"],
                 },
                 handler=_write_file,
+                effects=frozenset({"write"}),
             ),
             Tool(
                 name="run_shell",
@@ -173,6 +211,9 @@ def create_default_tools() -> ToolRegistry:
                     "required": ["command"],
                 },
                 handler=_run_shell,
+                # 任意 Shell 命令可能读写文件、启动进程或联网，不伪装成完整已知效果集。
+                # 资源解析器也先留空，后续网关必须显式处理未知语义。
+                effects=None,
             ),
         ]
     )

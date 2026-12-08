@@ -212,7 +212,7 @@ CLI 显式挂载 `defaults.tools.DefaultTools`，其 tools() 复用原三个文�
 与论文工具经过相同登记入口。`Harness.default(agent)` 本身仍只配置 Prompt/Context，
 不会额外替调用方选择模型和工具。调用方 Registry 不被修改，Registry 适配器提供
 本次定义快照；自定义 ToolPort 固定名称与 Schema，其后端状态仍由调用方负责。
-owner 是归属信息，不代表权限授权；effects、审批、沙箱等仍在 P2 后续步骤实现。
+owner 是归属信息，不代表权限授权；effects 元数据见 P2.1，审批与沙箱仍待后续步骤实现。
 
 已完成 P1.9 冲突与组合解释。扩展可声明下列元数据，目标均为组件 id：
 
@@ -253,6 +253,35 @@ async with await harness.build() as run:
 报告是纯数据副本，关闭后仍可核对。`AssemblyError` 兼容 ValueError，并提供
 `error.detail.code/message/extensions/ports` 和 `as_dict()`，便于区分依赖、冲突与契约错误。
 version 当前用于报告，不代表已实现版本范围求解、API 迁移、持久 Spec 或运行中热重载。
+
+已完成 P2.1 工具 effects/owner/资源解析器声明，定义集中在 `tools.py`：
+
+```python
+from tools import Tool
+
+tool = Tool(
+    name="save_and_upload",
+    description="保存文件并上传",
+    parameters={"type": "object"},
+    handler=save_and_upload,  # 调用方提供的同步或异步执行函数
+    effects={"write", "network"},
+    resource_resolver=lambda args: ("file:" + args["path"], "url:" + args["url"]),
+)
+```
+
+effects 可声明 read/write/exec/network/message 的任意组合；输入 set 会复制为
+frozenset。`None` 表示未知，空集合表示明确声明无副作用，两者不同；未声明不能
+推断为 read。注册时检查声明形状及拼写，资源解析器必须为同步 callable 或 None。
+owner 沿用 P1.8 规则，由装配器使用真实扩展 id 赋值，覆盖工具自报 owner。
+`tool.metadata()` / `registry.metadata()` / `run.tool_metadata` 提供内部诊断副本：
+effects 未知时为 None，`has_resource_resolver=False` 表示没有声明解析器。
+元数据不会进入发给模型的工具 Schema；注册、快照和工具视图均保留声明。
+
+默认 read_file 声明 read，write_file 声明 write；任意 Shell 命令的完整副作用
+不能仅凭名称推断，因此 run_shell 的 effects 保持未知。默认路径解析器先不填充，
+留到 P2.3 的统一 EffectRequest/规范资源实现。本步只保存解析器引用，不在注册或
+执行时自动调用它；Schema 入参校验、资源规范化、权限审批分别在后续步骤接入。
+声明是工具作者提供的信息，不构成沙箱或执行授权，现有执行行为保持不变。
 
 ## 安装与配置
 

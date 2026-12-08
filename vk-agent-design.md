@@ -6,7 +6,7 @@
 >
 > **组织原则**：`runtime/` 放公共执行原语，`defaults/` 放参考机制与基线策略。**一篇论文一个独立入口类，默认一个目录；小实验也可一个 `.py`**。论文的算法、工具、权限、Prompt 和实验配置均留在自己的包内，不按研究维度拆到全局目录。一个类可以实现多个能力接口，接口分离不要求文件或类分离。
 >
-> **文档状态（2026-12-07）**：本文为目标架构。当前已完成 P0、P1.1（最小端口及旧接口适配）、P1.2（默认 Runner 包装层）、P1.3（显式扩展类及成功结束观察回调）、P1.4（Context 请求变换及提示卸载）、P1.5（context.policy 显式替换）、P1.6（默认 Prompt/Context 组合）、P1.7（新增能力与多接口绑定）、P1.8（生命周期与工具/Hook 归属）与 P1.9（依赖、原子冲突与绑定解释），其余目录、类型及 API 仍为待实现设计。前次设计检查覆盖五个本地 `*-proto` 的相关源码；参考实现不等于已迁移，也不构成真实模型效果证据。
+> **文档状态（2026-12-08）**：本文为目标架构。当前已完成 P0、P1.1（最小端口及旧接口适配）、P1.2（默认 Runner 包装层）、P1.3（显式扩展类及成功结束观察回调）、P1.4（Context 请求变换及提示卸载）、P1.5（context.policy 显式替换）、P1.6（默认 Prompt/Context 组合）、P1.7（新增能力与多接口绑定）、P1.8（生命周期与工具/Hook 归属）、P1.9（依赖、原子冲突与绑定解释）及 P2.1（工具副作用与资源元数据），其余目录、类型及 API 仍为待实现设计。前次设计检查覆盖五个本地 `*-proto` 的相关源码；参考实现不等于已迁移，也不构成真实模型效果证据。
 
 ## 1. 检查结论与设计约束
 
@@ -31,6 +31,8 @@
 2026-12-07 P1.8 更新：Harness.build/close 构建并释放一次任务的 HarnessRun，原 run 自动执行完整生命周期；扩展 tools()/close() 与工具/Hook 按 owner 登记，默认工具也走统一入口。调用方 Registry 不被修改，同名工具和重复 owner 报错，活动会话保持快照。关闭先注销入口再逆序释放全部已构造组件，失败与取消也清理，原运行错误保留清理原因链。68 项离线测试通过（新增 12 项）。owner 不代表权限，effects/沙箱仍待 P2；手动 build 需 close 或 async with，构造函数抛错前的资源由自身清理。
 
 2026-12-07 P1.9 更新：新增稳定依赖图排序、requires/before/after/conflicts 和多端口 splittable 校验；普通提供者先于替换者，同级按 id 排序。多端口包默认拒绝半替换，完全替换后休眠并撤销本次工具/Hook，显式允许拆分才可保留部分能力。use/unuse 支持批量原子配置，循环或缺失依赖在构造前失败，活动 Run 不热重载。Harness/HarnessRun.explain_bindings 返回提供者、版本、原因和替换链副本，AssemblyError 提供结构化 code。80 项离线测试通过（新增 12 项），P1 九步完成；版本范围求解、持久 Spec 和 API 迁移仍待后续阶段。
+
+2026-12-08 P2.1 更新：Tool 增加 effects 与 resource_resolver，owner 沿用 P1.8 的装配赋值规则。效果集合可同时包含 write/network 等，None 与明确无效果的空集合区分；定义/注册时校验并保留快照，未知不推断为 read。内部 metadata 诊断沿适配器与运行工具视图透传，不进入模型 Schema。默认文件工具声明 read/write，任意 Shell 的完整效果与默认资源解析器仍未知。89 项离线测试通过（新增 9 项）。本步仅声明元数据，入参 Schema、EffectRequest 规范资源和权限裁决留给 P2.2 之后。
 
 旧设计的方向可以保留，但必须修正以下问题：
 
@@ -575,7 +577,7 @@ vk-agent/
 
 | 步骤 | 这次只实现什么 / 主要修改文件 | 参考源码与阅读入口 | 怎么判断学会了 |
 | --- | --- | --- | --- |
-| P2.1 工具 effects/owner | tools.py 给 Tool 增加 effects、owner、资源解析器字段。 | [kitagent-proto/src/agent_runtime/core/tools/base.py](kitagent-proto/src/agent_runtime/core/tools/base.py) → `BaseTool` | 未知元数据可识别；一个工具能同时声明 write 与 network。 |
+| P2.1 工具 effects/owner（已完成，2026-12-08） | tools.py 的 Tool 增加 effects 与资源解析器字段，保留装配 owner；诊断与快照透传，未知值显式保留。 | [kitagent-proto/src/agent_runtime/core/tools/base.py](kitagent-proto/src/agent_runtime/core/tools/base.py) → `BaseTool`（借鉴描述/执行分离，字段为本项目设计） | write 与 network 可同时声明；未知与空集合不同，解析器仅保存不隐式调用。89 项离线测试通过（新增 9 项），未提前实现资源规范化或权限阻断。 |
 | P2.2 Schema 校验 | runtime/gateways.py 只增加入参校验，非法调用不进入 handler。 | [kitagent-proto/src/agent_runtime/core/tools/invocation.py](kitagent-proto/src/agent_runtime/core/tools/invocation.py) → `invoke_tool` | 只读其 model_validate/schema_error 分支；参数错误带 call ID，暂不复制其恢复与重试逻辑。 |
 | P2.3 标准 EffectRequest | runtime/ports.py 定义统一资源请求；默认 Tool Adapter 负责把 path 等参数转换进去。 | [kitagent-proto/src/agent_runtime/core/sandbox/base.py](kitagent-proto/src/agent_runtime/core/sandbox/base.py) → `SandboxRuntime` | 同一路径的不同表示得到规范资源；本步先用临时目录，不加审批。 |
 | P2.4 默认权限基线 | defaults/permission.py 单独实现 readonly，再加 ask/auto 的明确规则。 | [kitagent-proto/src/agent_runtime/core/permissions/policy.py](kitagent-proto/src/agent_runtime/core/permissions/policy.py) → `evaluate` | 只读模式拒绝写；未知工具不能隐式允许。先直接测策略，不连接执行。 |

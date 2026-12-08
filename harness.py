@@ -381,6 +381,11 @@ class HarnessRun:
         return self._tools.owners() if self._tools is not None else {}
 
     @property
+    def tool_metadata(self):
+        """P2.1 展示本次工具声明，未知值保留；不代表已经执行权限检查。"""
+        return self._tools.metadata() if self._tools is not None else {}
+
+    @property
     def hook_owners(self) -> dict[str, tuple[str, ...]]:
         return {hook: tuple(owners) for hook, owners in self._hooks.items()}
 

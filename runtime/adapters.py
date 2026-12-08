@@ -40,6 +40,9 @@ class ToolRegistryAdapter:
     def owners(self) -> dict[str, str]:
         return self.registry.owners()
 
+    def metadata(self) -> dict[str, dict[str, Any]]:
+        return self.registry.metadata()
+
     def snapshot(self) -> ToolRegistryAdapter:
         """P1.8 固定本次工具定义，后续注册不改变活动 Run。"""
         return ToolRegistryAdapter(self.registry.snapshot())
