@@ -10,9 +10,43 @@ P1.7 增加最小 Prompt、Skill 选择、学习输入/提案契约，尚非完�
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Protocol
+import json
+from typing import Any, Callable, Protocol
 
 from models import LLMResponse, Message, ToolCall
+
+
+# P2.3：默认适配器与论文工具共用这一契约，但各自解释自己的参数。
+# 返回的是资源标识，不是授权结论；没有解析器与显式返回空 tuple 的含义不同。
+ResourceResolver = Callable[[dict[str, Any]], tuple[str, ...]]
+
+
+@dataclass(frozen=True)
+class EffectRequest:
+    """一次已通过 Schema 校验的工具调用，供后续权限层消费的统一请求。
+
+    tool_call_id 关联模型调用与回执；owner 来自 Registry 的真实登记归属。
+    effects=None / resources=None 分别表示副作用或目标资源未知；空集合/空 tuple
+    则表示工具作者明确声明没有相应内容。未知不能被下游当成 read 或自动允许。
+
+    arguments_json 保存解析前已验证参数的独立 JSON 快照。只冻结 dataclass 中的
+    dict 并不能阻止深层修改，所以内部保存不可变字符串，arguments 属性每次返回
+    新副本；资源解析器、调用方或未来策略都不能通过修改副本改变待执行的参数。
+    文件资源由默认适配器产出 file:///... URI；论文资源可以使用自己的稳定命名。
+    此对象只是声明，尚不代表 Host 校验、审批或沙箱隔离已经完成。
+    """
+
+    tool_call_id: str | None
+    tool_name: str
+    owner: str
+    effects: frozenset[str] | None
+    resources: tuple[str, ...] | None
+    arguments_json: str
+
+    @property
+    def arguments(self) -> dict[str, Any]:
+        """按需解出独立参数副本；handler 使用与本请求绑定的这一份值。"""
+        return json.loads(self.arguments_json)
 
 
 class ModelPort(Protocol):

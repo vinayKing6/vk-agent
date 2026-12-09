@@ -95,7 +95,10 @@ class ToolMetadataTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(metadata["read_file"]["effects"], ["read"])
         self.assertEqual(metadata["write_file"]["effects"], ["write"])
         self.assertIsNone(metadata["run_shell"]["effects"])
-        self.assertTrue(all(not item["has_resource_resolver"] for item in metadata.values()))
+        # P2.3 已给默认文件工具绑定解析器；Shell 仍不能凭命令名猜测资源。
+        self.assertTrue(metadata["read_file"]["has_resource_resolver"])
+        self.assertTrue(metadata["write_file"]["has_resource_resolver"])
+        self.assertFalse(metadata["run_shell"]["has_resource_resolver"])
         harness = Harness.default(Agent(ports=RunPorts(ScriptedModel([]), EchoTools()))).use(DefaultTools)
         async with await harness.build() as run:
             self.assertEqual(run.tool_metadata["read_file"]["owner"], "default.tools")
@@ -110,13 +113,17 @@ class ToolMetadataTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(adapter.metadata()["pure"]["effects"], [])
         self.assertEqual(adapter.schemas(), [{"name": "pure", "description": "", "parameters": {}}])
 
-    async def test_execute_does_not_implicitly_resolve_resources_or_authorize(self):
-        """本步只存声明，解析器不偷偷接进执行链；P2.2/P2.3 另行实现。"""
+    async def test_execute_resolves_resources_but_does_not_authorize(self):
+        """P2.3 接上解析，未知 effects 仍保留；尚未加权限和审批阻断。"""
+        resolutions = []
+
         def resolver(arguments):
-            raise AssertionError("P2.1 must not invoke resolver implicitly")
+            resolutions.append(arguments)
+            return ()
 
         registry = ToolRegistry([Tool("legacy", "", {}, lambda: "executed", resource_resolver=resolver)])
         self.assertEqual(await registry.execute("legacy", {}), "executed")
+        self.assertEqual(resolutions, [{}])
         self.assertIsNone(registry.metadata()["legacy"]["effects"])
 
     def test_registration_rechecks_mutated_metadata(self):

@@ -6,7 +6,8 @@ from typing import Any
 
 from llm import LLMClient
 from models import LLMResponse, Message, ToolCall
-from runtime.ports import RunPorts
+from runtime.ports import EffectRequest, RunPorts
+from runtime.gateways import ResourceFailure, SchemaFailure
 from tools import ToolRegistry
 
 
@@ -46,6 +47,10 @@ class ToolRegistryAdapter:
     def snapshot(self) -> ToolRegistryAdapter:
         """P1.8 固定本次工具定义，后续注册不改变活动 Run。"""
         return ToolRegistryAdapter(self.registry.snapshot())
+
+    def resolve_effects(self, call: ToolCall) -> EffectRequest | SchemaFailure | ResourceFailure:
+        """P2.3 显式查看标准请求；不执行工具，也不更改 Loop 的最小 ToolPort。"""
+        return self.registry.resolve_effects(call.name, call.arguments, tool_call_id=call.id)
 
     async def execute(self, call: ToolCall) -> str:
         # 名称和参数用于执行，ID 透传给 Schema 错误；Loop 仍用同一 ID 关联结果。

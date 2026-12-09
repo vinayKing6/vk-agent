@@ -1,4 +1,4 @@
-"""P2.2：工具执行前的入参 Schema 网关，暂不接权限、恢复或重试。
+"""P2.2/P2.3：执行前先校验入参，再构建标准资源请求，暂不接权限或审批。
 
 参考 kitagent 的 invocation.py 中 model_validate/schema_error 分支：先校验，
 失败则返回错误而不调用工具。本项目工具已有 JSON Schema，因此使用 jsonschema
@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import dataclass
+import inspect
 import json
 import math
 from typing import Any
@@ -16,6 +17,8 @@ from typing import Any
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError
 from referencing import Registry
+
+from runtime.ports import EffectRequest, ResourceResolver
 
 
 @dataclass(frozen=True)
@@ -31,6 +34,54 @@ class SchemaFailure:
             "error": "schema_error", "tool_call_id": self.tool_call_id,
             "tool_name": self.tool_name, "message": self.message, "path": self.path,
         }, ensure_ascii=False)
+
+
+@dataclass(frozen=True)
+class ResourceFailure:
+    """解析器失败的工具回执：与 Schema 错误区分，仍由原 Loop 回写给模型。"""
+
+    tool_call_id: str | None
+    tool_name: str
+    message: str
+
+    def to_text(self) -> str:
+        return json.dumps({
+            "error": "resource_error", "tool_call_id": self.tool_call_id,
+            "tool_name": self.tool_name, "message": self.message,
+        }, ensure_ascii=False)
+
+
+def build_effect_request(
+    *, tool_name: str, tool_call_id: str | None, owner: str,
+    effects: frozenset[str] | None, arguments: dict[str, Any],
+    resolver: ResourceResolver | None,
+) -> EffectRequest | ResourceFailure:
+    """把已验证参数和工具元数据组装为统一请求，不认识具体工具的业务字段。
+
+    调用者必须先完成 ToolArgumentSchema.validate。解析器拿到参数副本，只解释资源，
+    不允许借解析过程偷偷改写 handler 参数。论文资源如 memory:paper-a/item-1
+    保留其原语义；通用网关不会把任意字符串误认为文件路径或猜测 Shell 影响范围。
+    未声明解析器时保留 resources=None，并保持旧工具可执行的兼容行为。
+    """
+    try:
+        arguments_json = json.dumps(arguments, ensure_ascii=False, sort_keys=True, allow_nan=False)
+        resources = None
+        if resolver is not None:
+            resolved = resolver(json.loads(arguments_json))
+            # 可调用对象可能伪装为同步函数却返回协程，不能把它当资源或偷偷 await。
+            # 关闭本次创建的协程，避免未 await 的 RuntimeWarning；取消仍向上传播。
+            if inspect.iscoroutine(resolved):
+                resolved.close()
+            if (not isinstance(resolved, tuple)
+                    or any(not isinstance(item, str) or not item.strip() for item in resolved)):
+                raise ValueError("resource_resolver must return tuple of non-empty resource strings")
+            # 重复资源只保留一次，顺序稳定；不改写作者定义的资源命名空间。
+            resources = tuple(dict.fromkeys(resolved))
+        return EffectRequest(tool_call_id, tool_name, owner, effects, resources, arguments_json)
+    except Exception as error:
+        # 资源没有成功解释就停止，不降级成“资源未知”后执行，否则会掩盖解析器故障。
+        # BaseException（例如取消）不捕获，沿已有运行清理路径传播。
+        return ResourceFailure(tool_call_id, tool_name, f"Resource resolution failed: {error}")
 
 
 def _check_json_value(value: Any) -> None:

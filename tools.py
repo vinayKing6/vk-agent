@@ -16,12 +16,12 @@ import inspect
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Union
 
-from runtime.gateways import ToolArgumentSchema
+from runtime.gateways import ResourceFailure, SchemaFailure, ToolArgumentSchema, build_effect_request
+from runtime.ports import EffectRequest, ResourceResolver
 
 # 工具处理函数既可以是普通同步函数，也可以是 async 异步函数
 ToolHandler = Callable[..., Union[str, Awaitable[str]]]
-# P2.1 描述接口，P2.2 只校验参数；规范化资源和权限裁决留给后续步骤。
-ResourceResolver = Callable[[dict[str, Any]], tuple[str, ...]]
+# ResourceResolver 从统一端口导入；继续允许旧调用方 from tools import ResourceResolver。
 EFFECT_NAMES = frozenset({"read", "write", "exec", "network", "message"})
 
 
@@ -119,18 +119,40 @@ class ToolRegistry:
         """导出当前所有已注册工具的 Schema 列表，传给 LLMClient。"""
         return deepcopy([tool.schema() for tool in self._tools.values()])
 
-    async def execute(self, name: str, arguments: dict[str, Any], *, tool_call_id: str | None = None) -> str:
-        """按名称查找并执行工具；任何异常都转为错误文本回传给模型，不中断主循环。"""
+    def resolve_effects(
+        self, name: str, arguments: dict[str, Any], *, tool_call_id: str | None = None,
+    ) -> EffectRequest | SchemaFailure | ResourceFailure:
+        """P2.3 只校验和解析，不调用 handler，也不批准执行。
+
+        execute 复用此入口，外部也可单独查看标准请求。顺序固定为 Schema → 解析，
+        保证类型错误时解析器不会先访问不合法字段。owner 使用已登记定义中的值，
+        不能由模型参数伪造。解析器是可信同步代码，应保持无副作用。
+        """
         tool = self._tools.get(name)
         if tool is None:
-            return f"Error: unknown tool '{name}'"
+            return ResourceFailure(tool_call_id, name, f"Unknown tool: {name}")
         failure = self._argument_schemas[name].validate(
             arguments, tool_name=name, tool_call_id=tool_call_id,
         )
         if failure is not None:
-            return failure.to_text()
+            return failure
+        return build_effect_request(
+            tool_name=name, tool_call_id=tool_call_id, owner=tool.owner, effects=tool.effects,
+            arguments=arguments, resolver=tool.resource_resolver,
+        )
+
+    async def execute(self, name: str, arguments: dict[str, Any], *, tool_call_id: str | None = None) -> str:
+        """Schema → EffectRequest → handler；错误以字符串回写，取消继续向上传播。"""
+        tool = self._tools.get(name)
+        if tool is None:
+            return f"Error: unknown tool '{name}'"
+        request = self.resolve_effects(name, arguments, tool_call_id=tool_call_id)
+        if not isinstance(request, EffectRequest):
+            return request.to_text()
         try:
-            result = tool.handler(**arguments)
+            # 使用与标准请求绑定的参数副本；解析器修改自己的输入不影响真实执行。
+            # P2.4/P2.6 后续在此请求与 handler 之间接权限策略，本步不加审批。
+            result = tool.handler(**request.arguments)
             # 统一兼容同步函数与 async 异步函数
             if inspect.isawaitable(result):
                 result = await result
@@ -181,8 +203,15 @@ async def _run_shell(command: str, timeout: float = 30.0) -> str:
     return combined or "(no output)"
 
 
-def create_default_tools() -> ToolRegistry:
-    """构建 Phase 0 默认工具集（文件读、文件写、命令执行）。"""
+def create_default_tools(*, base_path: str | Path | None = None) -> ToolRegistry:
+    """构建默认工具；文件相对路径固定基于创建时的目录，便于临时目录验收。
+
+    延迟导入默认语义适配器，避免 tools 与继承 Harness 的默认提供者在模块加载时
+    互相引用。通用 Registry 仍不认识 file_path；只在这里给默认工具绑定解释器。
+    """
+    from defaults.tools import FileToolAdapter
+
+    files = FileToolAdapter(base_path=base_path, read_file=_read_file, write_file=_write_file)
     return ToolRegistry(
         [
             Tool(
@@ -196,8 +225,9 @@ def create_default_tools() -> ToolRegistry:
                     "required": ["file_path"],
                     "additionalProperties": False,
                 },
-                handler=_read_file,
+                handler=files.read_file,
                 effects=frozenset({"read"}),
+                resource_resolver=files.resolve_resources,
             ),
             Tool(
                 name="write_file",
@@ -211,8 +241,9 @@ def create_default_tools() -> ToolRegistry:
                     "required": ["file_path", "content"],
                     "additionalProperties": False,
                 },
-                handler=_write_file,
+                handler=files.write_file,
                 effects=frozenset({"write"}),
+                resource_resolver=files.resolve_resources,
             ),
             Tool(
                 name="run_shell",

@@ -278,10 +278,9 @@ effects 未知时为 None，`has_resource_resolver=False` 表示没有声明解�
 元数据不会进入发给模型的工具 Schema；注册、快照和工具视图均保留声明。
 
 默认 read_file 声明 read，write_file 声明 write；任意 Shell 命令的完整副作用
-不能仅凭名称推断，因此 run_shell 的 effects 保持未知。默认路径解析器先不填充，
-留到 P2.3 的统一 EffectRequest/规范资源实现。本步只保存解析器引用，不在注册或
-执行时自动调用它；Schema 入参校验、资源规范化、权限审批分别在后续步骤接入。
-声明是工具作者提供的信息，不构成沙箱或执行授权，现有执行行为保持不变。
+不能仅凭名称推断，因此 run_shell 的 effects 保持未知。P2.1 阶段只保存解析器引用；
+当前 P2.3 已给默认文件工具绑定路径解析器，并在执行前调用，详见下文。
+声明是工具作者提供的信息，不构成沙箱或执行授权。
 
 已完成 P2.2 工具入参 Schema 校验。新增运行依赖 `jsonschema` 与 `referencing`，
 更新代码后先执行 `python -m pip install -r requirements.txt`。
@@ -308,7 +307,76 @@ format 保持默认注解语义，未启用额外格式断言。外部引用不�
 额外字段按 JSON Schema 的 additionalProperties 规则处理；默认三个工具显式设为 false。
 Schema 导出与编译都使用副本，快照内校验规则和模型看到的声明保持一致。
 合法参数的原同步/异步 handler、未知工具与运行错误语义保持兼容。
-本步尚不调用 resource_resolver，也不做路径授权、审批、预算或恢复；合法参数不代表有权执行。
+P2.2 只处理参数合法性；当前 P2.3 继续接入资源解析。路径授权、审批、预算或恢复尚未实现。
+
+已完成 P2.3 标准 `EffectRequest`。本步把“参数形状合法”继续解释成
+“哪个 owner 的工具，以什么参数，对哪些资源产生哪些效果”，执行链为：
+
+```text
+ToolCall → Schema 校验 → 资源解析 → EffectRequest → handler → 工具观察 → 模型继续
+```
+
+- `runtime/ports.py`：定义只读请求，包含 call ID、工具名、真实 owner、effects、
+  resources 和参数 JSON 快照。`request.arguments` 每次返回独立副本，修改它不影响请求。
+  `resources=None` 表示未知，`()` 表示明确声明没有资源；effects 的 None/空集合规则相同。
+- `defaults/tools.py`：`FileToolAdapter` 解释默认 `file_path`，创建时固定 `base_path`
+  （默认当前目录）；展开 `~`、规范相对/绝对路径、处理 `.`/`..` 和已存在的符号链接，
+  统一产出 `Path.as_uri()` 的文件 URI。解析与读写执行使用同一套路径规则。
+  不存在的写入目标也可描述，解析本身不会创建父目录、写文件或调用 handler。
+- `runtime/gateways.py`：通用组装器调用工具自己的同步解析器，只接受非空字符串 tuple，
+  保序去重。它不猜测论文业务 ID 的含义，也不把任意资源字符串当文件路径。
+  解析器异常或非法返回值产生带 call ID 的 `resource_error`，handler 不执行。
+- `tools.py`：Registry 的 `resolve_effects()` 可独立查看请求；`execute()` 先校验/解析，
+  再用请求绑定的参数副本执行。注册、Schema 导出和快照不会调用解析器。
+  `runtime/adapters.py` 提供按 `ToolCall` 调用的同名查看接口，Loop 保持不变。
+
+在项目虚拟环境中可以直接试验解析，以下代码不会写入文件：
+
+```python
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from models import ToolCall
+from runtime.adapters import ToolRegistryAdapter
+from tools import create_default_tools
+
+with TemporaryDirectory() as directory:
+    root = Path(directory).resolve()
+    port = ToolRegistryAdapter(create_default_tools(base_path=root))
+    request = port.resolve_effects(ToolCall("write-1", "write_file", {
+        "file_path": "./note.txt", "content": "P2.3 hello",
+    }))
+    print(request.owner)       # caller；Harness 挂载 DefaultTools 时为 default.tools
+    print(request.effects)     # frozenset({'write'})
+    print(request.resources)   # (root / 'note.txt').as_uri() 所组成的单元素 tuple
+    assert request.resources == ((root / "note.txt").as_uri(),)
+    assert not (root / "note.txt").exists()
+```
+
+跑完整链路的测试：
+
+```bash
+python -m unittest discover -s tests -p 'test_effect_requests.py' -v
+```
+
+其中 `test_default_harness_write_read_loop_uses_one_canonical_file` 使用正式的
+`DefaultTools → Harness → Agent` 链路：脚本模型提出写 `./note.txt`，真实 handler
+写入临时目录；下一轮按绝对路径读取，真实读取结果 `P2.3 hello` 回写模型，
+最终输出“文件内容是 P2.3 hello”。测试同时检查写、读回执的调用 ID。
+另一个扩展测试让非法 memory ID 解析失败、回写 `resource_error`，下一轮合法 ID
+只执行一次 handler。模型响应预先编排，验证运行时链路，不代表真实模型推理效果。
+
+本步尚不接权限或审批；合法资源请求仍沿原行为执行。`base_path` 只是相对路径基准，
+不是访问上限；`resolve()` 不等于沙箱，也不解决解析与执行之间符号链接变化的竞态。
+这些真实范围与执行边界留给 P2.8 Host/后端。Shell 的 effects/resources 仍为 None，
+没有解析器的旧工具也保留未知，后续权限策略必须显式处理。
+任意外部 ToolPort 的后端语义仍由该实现负责，本步的资源解析保证作用于 Registry 工具，
+包括 Harness 登记的默认/扩展工具及调用方 Registry 快照。
+
+参考源码是 `kitagent-proto/src/agent_runtime/core/sandbox/base.py` 的
+`SandboxRuntime.read_text/write_text`，配合 `sandbox/models.py` 的
+`ReadRequest/WriteRequest`：借鉴“结构化请求与执行分离”的边界；本项目的
+统一 `EffectRequest`、资源 URI 与解析错误回写为自身设计，没有迁移其沙箱实现。
 
 ## 安装与配置
 

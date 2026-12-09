@@ -6,7 +6,7 @@
 >
 > **组织原则**：`runtime/` 放公共执行原语，`defaults/` 放参考机制与基线策略。**一篇论文一个独立入口类，默认一个目录；小实验也可一个 `.py`**。论文的算法、工具、权限、Prompt 和实验配置均留在自己的包内，不按研究维度拆到全局目录。一个类可以实现多个能力接口，接口分离不要求文件或类分离。
 >
-> **文档状态（2026-12-08）**：本文为目标架构。当前已完成 P0、P1.1（最小端口及旧接口适配）、P1.2（默认 Runner 包装层）、P1.3（显式扩展类及成功结束观察回调）、P1.4（Context 请求变换及提示卸载）、P1.5（context.policy 显式替换）、P1.6（默认 Prompt/Context 组合）、P1.7（新增能力与多接口绑定）、P1.8（生命周期与工具/Hook 归属）、P1.9（依赖、原子冲突与绑定解释）、P2.1（工具副作用与资源元数据）及 P2.2（工具入参 Schema 校验），其余目录、类型及 API 仍为待实现设计。前次设计检查覆盖五个本地 `*-proto` 的相关源码；参考实现不等于已迁移，也不构成真实模型效果证据。
+> **文档状态（2026-12-09）**：本文为目标架构。当前已完成 P0、P1.1（最小端口及旧接口适配）、P1.2（默认 Runner 包装层）、P1.3（显式扩展类及成功结束观察回调）、P1.4（Context 请求变换及提示卸载）、P1.5（context.policy 显式替换）、P1.6（默认 Prompt/Context 组合）、P1.7（新增能力与多接口绑定）、P1.8（生命周期与工具/Hook 归属）、P1.9（依赖、原子冲突与绑定解释）、P2.1（工具副作用与资源元数据）、P2.2（工具入参 Schema 校验）及 P2.3（标准 EffectRequest 与规范文件资源），其余目录、类型及 API 仍为待实现设计。前次设计检查覆盖五个本地 `*-proto` 的相关源码；参考实现不等于已迁移，也不构成真实模型效果证据。
 
 ## 1. 检查结论与设计约束
 
@@ -35,6 +35,8 @@
 2026-12-08 P2.1 更新：Tool 增加 effects 与 resource_resolver，owner 沿用 P1.8 的装配赋值规则。效果集合可同时包含 write/network 等，None 与明确无效果的空集合区分；定义/注册时校验并保留快照，未知不推断为 read。内部 metadata 诊断沿适配器与运行工具视图透传，不进入模型 Schema。默认文件工具声明 read/write，任意 Shell 的完整效果与默认资源解析器仍未知。89 项离线测试通过（新增 9 项）。本步仅声明元数据，入参 Schema、EffectRequest 规范资源和权限裁决留给 P2.2 之后。
 
 2026-12-08 P2.2 更新：runtime/gateways.py 提供 Draft 2020-12 工具入参校验；Registry 注册时检查并编译 Schema，调用时先校验后执行。参数错误以含 call ID 的 schema_error 回写，原 Loop 不变；通过 Harness 的自定义工具端口也校验其公开 Schema。默认工具禁止额外字段，Schema 副本/快照隔离，不强制转换类型、不自动注入默认值、不自动检索外部引用。临时依赖环境中 100 项离线测试通过（新增 11 项），新增 jsonschema/referencing 依赖。资源解析、权限、预算和恢复尚未接入。
+
+2026-12-09 P2.3 更新：runtime/ports.py 定义冻结 EffectRequest，统一 call ID、工具名、真实 owner、effects、resources 与独立参数快照。默认 FileToolAdapter 固定路径基准，将相对/绝对路径、点段、用户目录与已有符号链接归一为 file URI，解析与执行共用规则；不存在的写入目标可解析但不预先创建。Registry 执行前先 Schema 再资源解析，解析失败以 resource_error 回写且不进入 handler；论文解析器自行解释业务资源，未知与显式空资源区分，Shell 不推断完整资源。116 项离线测试通过（新增 16 项）。未接权限/审批，路径规范化不代表 Host 授权或沙箱，符号链接竞态仍待执行后端处理。
 
 旧设计的方向可以保留，但必须修正以下问题：
 
@@ -581,7 +583,7 @@ vk-agent/
 | --- | --- | --- | --- |
 | P2.1 工具 effects/owner（已完成，2026-12-08） | tools.py 的 Tool 增加 effects 与资源解析器字段，保留装配 owner；诊断与快照透传，未知值显式保留。 | [kitagent-proto/src/agent_runtime/core/tools/base.py](kitagent-proto/src/agent_runtime/core/tools/base.py) → `BaseTool`（借鉴描述/执行分离，字段为本项目设计） | write 与 network 可同时声明；未知与空集合不同，解析器仅保存不隐式调用。89 项离线测试通过（新增 9 项），未提前实现资源规范化或权限阻断。 |
 | P2.2 Schema 校验（已完成，2026-12-08） | runtime/gateways.py 校验工具入参，Registry/适配器/运行工具视图在实际执行前接入。 | [kitagent-proto/src/agent_runtime/core/tools/invocation.py](kitagent-proto/src/agent_runtime/core/tools/invocation.py) → `invoke_tool` 的 model_validate/schema_error 分支 | 无效参数不进 handler；错误包含 call ID，模型修正可继续。Draft 2020-12、无类型强转/外部检索，临时依赖环境全部 100 项离线测试通过（新增 11 项），不复制恢复和重试。 |
-| P2.3 标准 EffectRequest | runtime/ports.py 定义统一资源请求；默认 Tool Adapter 负责把 path 等参数转换进去。 | [kitagent-proto/src/agent_runtime/core/sandbox/base.py](kitagent-proto/src/agent_runtime/core/sandbox/base.py) → `SandboxRuntime` | 同一路径的不同表示得到规范资源；本步先用临时目录，不加审批。 |
+| P2.3 标准 EffectRequest（已完成，2026-12-09） | runtime/ports.py 定义冻结请求；defaults/tools.py 的 FileToolAdapter 归一文件资源，Registry/适配器接入 Schema 后解析。 | [kitagent-proto/src/agent_runtime/core/sandbox/base.py](kitagent-proto/src/agent_runtime/core/sandbox/base.py) → `SandboxRuntime.read_text/write_text`；[sandbox/models.py](kitagent-proto/src/agent_runtime/core/sandbox/models.py) → `ReadRequest/WriteRequest` | 同一路径不同表示得到同一 file URI；解析失败不执行，未知与空资源区分。116 项离线测试通过（新增 16 项），临时目录实际读写；未加权限/审批/沙箱，base_path 不是访问上限。 |
 | P2.4 默认权限基线 | defaults/permission.py 单独实现 readonly，再加 ask/auto 的明确规则。 | [kitagent-proto/src/agent_runtime/core/permissions/policy.py](kitagent-proto/src/agent_runtime/core/permissions/policy.py) → `evaluate` | 只读模式拒绝写；未知工具不能隐式允许。先直接测策略，不连接执行。 |
 | P2.5 论文专属解释/权限 | 在测试论文类中写专属工具参数解释与 check_permission，限定其候选区。 | [vk-agent-proto/agents/skill_candidates.py](vk-agent-proto/agents/skill_candidates.py) → `_validate_candidate` | 本论文越界 ID 被拒；无关 owner 返回 ABSTAIN；默认解析器不认识论文业务也可运行。 |
 | P2.6 统一裁决合并 | runtime/gateways.py 接默认/论文策略，加入 DENY/ASK/ALLOW/ABSTAIN 合并。 | [kitagent-proto/src/agent_runtime/core/permissions/policy.py](kitagent-proto/src/agent_runtime/core/permissions/policy.py) → `PermissionDecision` | 论文 ALLOW+默认 DENY 仍拒绝；全弃权不执行；本步不写 UI。 |
