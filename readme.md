@@ -378,6 +378,85 @@ python -m unittest discover -s tests -p 'test_effect_requests.py' -v
 `ReadRequest/WriteRequest`：借鉴“结构化请求与执行分离”的边界；本项目的
 统一 `EffectRequest`、资源 URI 与解析错误回写为自身设计，没有迁移其沙箱实现。
 
+已完成 P2.4 默认权限基线。新增 `defaults/permission.py`，先独立判断 P2.3 的
+`EffectRequest`，不修改 Loop、Registry 或 Harness 的实际执行行为。
+公共 `PermissionDecision`、冻结 `PermissionVerdict` 和 `PermissionPolicy.decide()`
+定义在 `runtime/ports.py`。策略返回裁决与原因码，不调用 handler、不弹出审批界面。
+
+| 请求 | readonly | ask（默认） | auto |
+| --- | --- | --- | --- |
+| 已知资源，只有 read 或明确无副作用 | ALLOW | ALLOW | ALLOW |
+| 已知 write/exec/network/message，或含这些效果的混合调用 | DENY | ASK | 完整匹配一条明确授权则 ALLOW，否则 ASK |
+| effects=None 或 resources=None | DENY | ASK | ASK，授权不能解锁未知 |
+| 非法效果名、错误声明形状或空身份 | DENY | DENY | DENY |
+
+`effects <= {"read"}` 检查整个集合，所以 `{read, write}` 不算只读。
+`None` 不会被转成空集合：未知与明确声明没有副作用/资源保持区分。
+`ASK` 仅表示需要后续审批；`ABSTAIN` 预留给 P2.5 owner 策略，不等于允许，
+默认策略总会给出 ALLOW/DENY/ASK 之一。裁决合并尚未实现。
+
+auto 的 `PermissionGrant` 同时匹配真实 owner、精确工具名，并覆盖请求中的全部
+effects 与全部 resources。资源按规范标识逐项匹配，不猜测路径前缀或通配符，
+也不把多条局部授权拼成一个更大的授权。授权配置复制并冻结调用方集合。
+readonly 不能被 grant 解锁，ask 也不会因为 grant 而跳过确认。
+
+以下例子可在项目虚拟环境的 Python 中直接运行：
+
+```python
+import asyncio
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from defaults.permission import DefaultPermission, PermissionGrant
+from tools import create_default_tools
+
+async def demo():
+    with TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        registry = create_default_tools(base_path=root)
+        requests = {
+            "read": registry.resolve_effects("read_file", {"file_path": "note.txt"}),
+            "write": registry.resolve_effects("write_file", {
+                "file_path": "./note.txt", "content": "P2.4 hello",
+            }),
+            "shell": registry.resolve_effects("run_shell", {"command": "echo hello"}),
+        }
+        for mode in ("readonly", "ask", "auto"):
+            policy = DefaultPermission(mode=mode)
+            for name, request in requests.items():
+                verdict = await policy.decide(request)
+                print(mode, name, verdict.decision.value, verdict.reason)
+
+        grant = PermissionGrant(
+            owner="caller", tool_name="write_file", effects={"write"},
+            resources={(root / "note.txt").as_uri()},
+        )
+        verdict = await DefaultPermission(mode="auto", grants=(grant,)).decide(requests["write"])
+        print("auto with grant:", verdict.decision.value, verdict.reason)
+        print("file exists:", (root / "note.txt").exists())  # False；本步没有执行文件写入
+
+asyncio.run(demo())
+```
+
+这条示例链路是 `工具参数 → Schema → 规范资源 → EffectRequest → 默认策略 → 裁决`。
+读取在三种模式下均为 allow；写入分别为 deny/ask/ask；Shell 因效果未知为
+deny/ask/ask。加上精确写入授权后 auto 返回 allow，但文件仍不存在。
+`ALLOW` 是本策略的意见，尚非 Host 授权；`readonly` 只读基线也不表示任意路径
+都可读。P2.6 才把裁决接到执行前统一消费，P2.7 实现审批，P2.8 加 Host 上限。
+当前 CLI 没有权限模式开关，`Harness.default()` 也尚未装配 permission.policy。
+
+独立验证：
+
+```bash
+python -m unittest discover -s tests -p 'test_permission.py' -v
+```
+
+参考 `kitagent-proto/src/agent_runtime/core/permissions/policy.py` 的
+`PermissionDecision/evaluate`（裁决与执行分离），以及
+`claude-code-proto/examples/settings/settings-strict.json` 的 ask/deny 配置边界。
+参考文件没有完整实现本项目三个模式；这里的模式、EffectRequest 规则与精确授权
+均是本项目实现，没有复制 Shell 正则或工具名白名单，也没有引入新依赖。
+
 ## 安装与配置
 
 在项目根目录执行（需要 Python 3.10 或更高版本）：

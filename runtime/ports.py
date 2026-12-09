@@ -10,6 +10,7 @@ P1.7 增加最小 Prompt、Skill 选择、学习输入/提案契约，尚非完�
 from __future__ import annotations
 
 from dataclasses import dataclass
+from enum import Enum
 import json
 from typing import Any, Callable, Protocol
 
@@ -47,6 +48,42 @@ class EffectRequest:
     def arguments(self) -> dict[str, Any]:
         """按需解出独立参数副本；handler 使用与本请求绑定的这一份值。"""
         return json.loads(self.arguments_json)
+
+
+class PermissionDecision(str, Enum):
+    """P2.4 公共裁决词汇；策略给出意见，执行网关以后负责消费。
+
+    使用 str + Enum 保留 Python 3.9 离线测试兼容性。ABSTAIN 表示“本策略不适用”，
+    绝不是允许；供后续 owner 策略使用，默认权限策略自己不会返回 ABSTAIN。
+    枚举的定义顺序不代表优先级，P2.6 再显式实现裁决合并。
+    """
+
+    ALLOW = "allow"
+    DENY = "deny"
+    ASK = "ask"
+    ABSTAIN = "abstain"
+
+
+@dataclass(frozen=True)
+class PermissionVerdict:
+    """单个策略的只读裁决与原因码，不是可重复使用的审批凭证。
+
+    reason 使用稳定短码，方便测试、后续 Trace 与 UI 区分未知效果、只读拒绝、
+    缺少授权等原因；不附带工具参数，避免为了说明原因而复制敏感内容。
+    """
+
+    decision: PermissionDecision
+    reason: str
+
+
+class PermissionPolicy(Protocol):
+    """只判断已解析请求，不执行工具、不调用审批 UI，也不签发 Host 能力。
+
+    本步默认策略不做 I/O，但沿用异步策略形状，后续 owner 策略或外部审查实现
+    可以异步判断。P2.4 先直接消费此契约做测试，尚未加入 Harness 装配槽位。
+    """
+
+    async def decide(self, request: EffectRequest) -> PermissionVerdict: ...
 
 
 class ModelPort(Protocol):
